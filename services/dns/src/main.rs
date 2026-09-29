@@ -465,6 +465,7 @@ fn main() -> ! {
     // this kicks off the thread that services the `libstd` calls for time-related things.
     // we want this started really early, because it sanity checks the RTC and a bunch of other stuff.
     time::start_time_server();
+    #[cfg(not(feature = "esp32s31"))]
     time::start_time_ux();
 
     let xns = xous_names::XousNames::new().unwrap();

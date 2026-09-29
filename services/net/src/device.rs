@@ -75,11 +75,26 @@ impl phy::Device for NetPhy {
                 },
             ))
         } else {
+            #[cfg(feature = "esp32s31")]
+            {
+                crate::esp32s31::com_shim::drain_rx();
+                if self.rx_avail.is_none() {
+                    self.rx_avail = crate::esp32s31::com_shim::pending_rx_len();
+                }
+            }
             if let Some(rx_len) = self.rx_avail.take() {
                 log::debug!("device rx of {} bytes", rx_len);
+                #[cfg(not(feature = "esp32s31"))]
                 self.com
                     .wlan_fetch_packet(&mut self.rx_buffer[..rx_len as usize])
                     .expect("Couldn't call wlan_fetch_packet in device adapter");
+                #[cfg(feature = "esp32s31")]
+                {
+                    let frame = crate::esp32s31::com_shim::fetch_rx().expect("RX length without a queued frame");
+                    let count = (rx_len as usize).min(frame.len());
+                    self.rx_buffer[..count].copy_from_slice(&frame[..count]);
+                    crate::esp32s31::backend::recycle_rx_buffer(frame);
+                }
 
                 Some((
                     NetPhyRxToken { buf: &mut self.rx_buffer[..rx_len as usize] },
@@ -113,7 +128,7 @@ impl phy::Device for NetPhy {
     fn capabilities(&self) -> DeviceCapabilities {
         let mut caps = DeviceCapabilities::default();
         caps.max_transmission_unit = NET_MTU;
-        caps.max_burst_size = Some(1);
+        caps.max_burst_size = Some(if cfg!(feature = "esp32s31") { 8 } else { 1 });
         caps.medium = Medium::Ethernet;
         caps
     }
@@ -397,6 +412,13 @@ impl<'a> phy::TxToken for NetPhyTxToken<'a> {
         }
         // forward the packet on if it's not a loopback (loopback will call return early and exit before
         // getting to this line)
+        #[cfg(feature = "esp32s31")]
+        if let Err(error) = crate::esp32s31::backend::tx(&self.buf[..len]) {
+            // Transient driver allocation failure: drop this frame and let
+            // TCP retransmit rather than killing the net service.
+            log::warn!("WLAN TX error {}; dropping frame", error);
+        }
+        #[cfg(not(feature = "esp32s31"))]
         self.com.wlan_send_packet(&self.buf[..len]).expect("driver error sending WLAN packet");
 
         result

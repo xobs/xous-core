@@ -167,6 +167,88 @@ pub fn reset_rtc(i2c: &mut llio::I2c, start_time: u64, tt: &ticktimer_server::Ti
     i2c.i2c_mutex_release();
 }
 
+#[cfg(feature = "esp32s31")]
+pub fn start_time_server() {
+    let pub_sid = xous::create_server_with_address(&TIME_SERVER_PUBLIC)
+        .expect("Couldn't create Ticktimer server");
+    let self_cid = xous::connect(pub_sid).unwrap();
+
+    thread::spawn(move || {
+        let tt = ticktimer_server::Ticktimer::new().unwrap();
+        // Wait for DHCP and the DNS server's main loop before resolving NTP.
+        tt.sleep_ms(5000).ok();
+        loop {
+            let socket_addr = SocketAddr::new(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::new(0, 0, 0, 0)),
+                49152,
+            );
+            match UdpSocket::bind(socket_addr) {
+                Ok(socket) => {
+                    socket.set_read_timeout(Some(std::time::Duration::from_secs(2))).ok();
+                    let context = NtpContext::new(StdTimestampGen::default());
+                    match sntpc::get_time("216.239.35.0:123", UdpSocketWrapper(socket), context) {
+                        Ok(time) => {
+                            let utc_ms = time.sec() as u64 * 1000
+                                + ((time.sec_fraction() as u64 * 1000) >> 32);
+                            log::info!("SNTP synchronized UTC: {} ms", utc_ms);
+                            xous::send_message(
+                                self_cid,
+                                Message::new_scalar(
+                                    TimeOp::SetUtcTimeMs.to_usize().unwrap(),
+                                    (utc_ms >> 32) as usize,
+                                    (utc_ms & 0xFFFF_FFFF) as usize,
+                                    0,
+                                    0,
+                                ),
+                            )
+                            .ok();
+                            break;
+                        }
+                        Err(error) => log::warn!("SNTP failed: {:?}", error),
+                    }
+                }
+                Err(error) => log::warn!("SNTP socket bind failed: {:?}", error),
+            }
+            tt.sleep_ms(5000).ok();
+        }
+    });
+
+    thread::spawn(move || {
+        let tt = ticktimer_server::Ticktimer::new().unwrap();
+        let mut utc_base_ms = 0u64;
+        let mut tick_base_ms = tt.elapsed_ms();
+        loop {
+            let msg = xous::receive_message(pub_sid).unwrap();
+            match FromPrimitive::from_usize(msg.body.id()) {
+                Some(TimeOp::SetUtcTimeMs) => xous::msg_scalar_unpack!(msg, hi, lo, _, _, {
+                    utc_base_ms = ((hi as u64) << 32) | (lo as u32) as u64;
+                    tick_base_ms = tt.elapsed_ms();
+                }),
+                Some(TimeOp::GetUtcTimeMs) => xous::msg_blocking_scalar_unpack!(msg, _, _, _, _, {
+                    let now = utc_base_ms + (tt.elapsed_ms() - tick_base_ms);
+                    xous::return_scalar2(
+                        msg.sender,
+                        (now & 0xFFFF_FFFF) as usize,
+                        (now >> 32) as usize,
+                    )
+                    .ok();
+                }),
+                Some(TimeOp::GetLocalTimeMs) => xous::msg_blocking_scalar_unpack!(msg, _, _, _, _, {
+                    let now = utc_base_ms + (tt.elapsed_ms() - tick_base_ms);
+                    xous::return_scalar2(
+                        msg.sender,
+                        (now >> 32) as usize,
+                        (now & 0xFFFF_FFFF) as usize,
+                    )
+                    .ok();
+                }),
+                _ => log::warn!("Unsupported S31 time opcode: {:?}", msg.body.id()),
+            }
+        }
+    });
+}
+
+#[cfg(not(feature = "esp32s31"))]
 pub fn start_time_server() {
     let rtc_checked = Arc::new(AtomicBool::new(false));
 

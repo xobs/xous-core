@@ -556,19 +556,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Retain early loader diagnostics. S31 uses its krn_l0 UART alias;
             // the legacy 0xffcf0000 mapping is compiled out for this target.
             builder.add_loader_feature("early-printk");
-            // Graphics bundle. Shellchat joins with networking in the next commit.
+            // M2 image: base services + the graphics bundle + shellchat. Each
+            // XIP service still takes a 32 KiB stack plus page tables; with
+            // process memory PSRAM-backed the bundle fits.
             for service in gfx_base_pkgs
                 .iter()
                 .map(|s| s.to_string())
                 .chain(
-                    ["gam", "modals", "trng", "ime-frontend", "ime-plugin-shell"]
-                        .iter()
-                        .map(|s| s.to_string()),
+                    [
+                        "gam",
+                        "modals",
+                        "trng",
+                        "ime-frontend",
+                        "ime-plugin-shell",
+                        "shellchat",
+                    ]
+                    .iter()
+                    .map(|s| s.to_string()),
                 )
                 .chain(get_cratespecs())
             {
                 builder.add_service(&service, LoaderRegion::Flash);
             }
+            // Network: S31 integrated WiFi + DNS.
+            builder.add_service("net", LoaderRegion::Flash);
+            builder.add_service("dns", LoaderRegion::Flash);
+            builder.add_feature("net/esp32s31");
+            builder.add_feature("shellchat/simple-tls");
+            builder.add_feature("shellchat/websocket");
+            builder.add_feature("shellchat/nettest");
             build_esp32s31_boot0 = true;
         }
         Some("esp32s31-flash") => {

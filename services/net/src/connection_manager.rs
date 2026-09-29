@@ -90,7 +90,10 @@ pub(crate) fn connection_manager(sid: xous::SID, activity_interval: Arc<AtomicU3
     let xns = xous_names::XousNames::new().unwrap();
     let mut com = com::Com::new(&xns).unwrap();
     let netmgr = net::NetManager::new();
-    let pddb = pddb::Pddb::new();
+    #[cfg(not(feature = "esp32s31"))]
+    let pddb = Some(pddb::Pddb::new());
+    #[cfg(feature = "esp32s31")]
+    let pddb = None::<pddb::Pddb>;
     let self_cid = xous::connect(sid).unwrap();
     // give the system some time to boot before trying to run a check on the EC minimum version, as it is in
     // reset on boot
@@ -130,8 +133,13 @@ pub(crate) fn connection_manager(sid: xous::SID, activity_interval: Arc<AtomicU3
         let pumping = pumping.clone();
         move || {
             let tt = ticktimer_server::Ticktimer::new().unwrap();
-            let pddb = pddb::Pddb::new();
-            pddb.is_mounted_blocking();
+            #[cfg(not(feature = "esp32s31"))]
+            let pddb = Some(pddb::Pddb::new());
+            #[cfg(feature = "esp32s31")]
+            let pddb = None::<pddb::Pddb>;
+            if let Some(pddb) = pddb {
+                pddb.is_mounted_blocking();
+            }
             loop {
                 let msg = xous::receive_message(sid).unwrap();
                 match FromPrimitive::from_usize(msg.body.id()) {
@@ -206,8 +214,16 @@ pub(crate) fn connection_manager(sid: xous::SID, activity_interval: Arc<AtomicU3
         }
     });
 
-    com.set_ssid_scanning(true).unwrap(); // kick off an initial SSID scan, we'll always want this info regardless
-    let mut scan_state = SsidScanState::Scanning;
+    // An explicit build-time AP is authoritative; do not scan for alternatives
+    // while its association is in progress.
+    if option_env!("XOUS_WIFI_SSID").is_none() {
+        com.set_ssid_scanning(true).unwrap(); // kick off an initial SSID scan
+    }
+    let mut scan_state = if option_env!("XOUS_WIFI_SSID").is_some() {
+        SsidScanState::Idle(Instant::now())
+    } else {
+        SsidScanState::Scanning
+    };
 
     send_message(run_cid, Message::new_scalar(PumpOp::Pump.to_usize().unwrap(), 0, 0, 0, 0))
         .expect("couldn't kick off next poll");
@@ -459,7 +475,8 @@ pub(crate) fn connection_manager(sid: xous::SID, activity_interval: Arc<AtomicU3
                             }
                         }
 
-                        if let Ok(ap_list_vec) = pddb.list_keys(AP_DICT_NAME, None) {
+                        #[cfg(not(feature = "esp32s31"))]
+                        if let Ok(ap_list_vec) = pddb.as_ref().unwrap().list_keys(AP_DICT_NAME, None) {
                             let mut ap_list = HashSet::<String>::new();
                             for ap in ap_list_vec {
                                 ap_list.insert(ap);
@@ -486,6 +503,7 @@ pub(crate) fn connection_manager(sid: xous::SID, activity_interval: Arc<AtomicU3
                                                 get_next_ssid(&mut ssid_list, &mut ssid_attempted, ap_list)
                                             {
                                                 let mut wpa_pw_file = pddb
+                                                    .as_ref().unwrap()
                                                     .get(
                                                         AP_DICT_NAME,
                                                         &ssid,

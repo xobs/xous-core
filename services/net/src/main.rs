@@ -16,6 +16,8 @@ use std_tcplistener::*;
 
 mod connection_manager;
 mod device;
+#[cfg(feature = "esp32s31")]
+mod esp32s31;
 
 #[cfg(test)]
 mod tests;
@@ -34,8 +36,10 @@ use smoltcp::iface::SocketHandle;
 use smoltcp::iface::{Config, Interface, SocketSet};
 use smoltcp::phy::{Device, Tracer};
 use smoltcp::socket::{icmp, tcp, udp};
+#[cfg(feature = "esp32s31")]
+use smoltcp::socket::dhcpv4;
 use smoltcp::time::{Duration, Instant};
-use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address};
+use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address, Ipv6Address};
 use smoltcp::wire::{Icmpv4Packet, Icmpv4Repr, Icmpv6Packet, Icmpv6Repr};
 use xous::{CID, Message, SID, msg_blocking_scalar_unpack, msg_scalar_unpack, try_send_message};
 use xous_ipc::Buffer;
@@ -134,6 +138,18 @@ fn set_com_ints(com_int_list: &mut Vec<ComIntSources>) {
     com_int_list.push(ComIntSources::Invalid);
 }
 
+fn monotonic_ms(timer: &ticktimer_server::Ticktimer) -> u64 {
+    #[cfg(feature = "esp32s31")]
+    {
+        let _ = timer;
+        esp32s31::os::monotonic_ms()
+    }
+    #[cfg(not(feature = "esp32s31"))]
+    {
+        timer.elapsed_ms()
+    }
+}
+
 /// Install an IPv4 configuration on the interface. The production caller is the
 /// `WlanIpConfigUpdate` COM interrupt handler, which invokes this when the EC's
 /// DHCP client binds; test images (renode-minimal) also call it once at boot to
@@ -146,12 +162,6 @@ fn apply_ipv4_config(
     dns_ipv4_hook: &mut XousScalarEndpoint,
 ) {
     log::info!("Network config acquired: {:?}", config);
-    log::info!(
-        "{}NET.OK,{:?},{}",
-        precursor_hal::board::BOOKEND_START,
-        std::net::IpAddr::from(config.addr),
-        precursor_hal::board::BOOKEND_END
-    );
     *net_config = Some(config);
     // update a static variable that tracks this, useful for e.g. UDP bind
     // address checking
@@ -160,11 +170,12 @@ fn apply_ipv4_config(
     if config.addr != [127, 0, 0, 1] {
         // note: ARP cache is stale. Maybe that's ok?
         iface.update_ip_addrs(|ip_addrs| {
-            ip_addrs.clear();
+            ip_addrs.retain(|addr| matches!(addr, IpCidr::Ipv6(_)));
+            let prefix_len = config.mask.iter().map(|octet| octet.count_ones() as u8).sum();
             ip_addrs
                 .push(IpCidr::new(
                     IpAddress::v4(config.addr[0], config.addr[1], config.addr[2], config.addr[3]),
-                    24,
+                    prefix_len,
                 ))
                 .unwrap();
             // ...and the loopback interface
@@ -185,6 +196,31 @@ fn apply_ipv4_config(
         ))
         .unwrap();
 
+    #[cfg(feature = "esp32s31")]
+    {
+        let mut arp = [0u8; 42];
+        arp[..6].fill(0xff);
+        arp[6..12].copy_from_slice(&config.mac);
+        arp[12..14].copy_from_slice(&[0x08, 0x06]);
+        arp[14..22].copy_from_slice(&[0, 1, 0x08, 0x00, 6, 4, 0, 2]);
+        arp[22..28].copy_from_slice(&config.mac);
+        arp[28..32].copy_from_slice(&config.addr);
+        // Target hardware address stays zero for a gratuitous announcement.
+        arp[38..42].copy_from_slice(&config.addr);
+        for _ in 0..3 {
+            if let Err(e) = esp32s31::backend::tx(&arp) {
+                log::warn!("esp-wifi: gratuitous ARP failed {}", e);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    log::info!(
+        "{}NET.OK,{:?},{}",
+        precursor_hal::board::BOOKEND_START,
+        std::net::IpAddr::from(config.addr),
+        precursor_hal::board::BOOKEND_END
+    );
     dns_allclear_hook.notify();
     dns_ipv4_hook.notify_custom_args([Some(u32::from_be_bytes(config.dns1)), None, None, None]);
     // the current implementation always returns 0.0.0.0 as the second dns,
@@ -198,6 +234,9 @@ fn main() -> ! {
     log_server::init_wait().unwrap();
     log::set_max_level(log::LevelFilter::Info);
     log::info!("my PID is {}", xous::process::id());
+
+    #[cfg(feature = "esp32s31")]
+    esp32s31::com_shim::start();
 
     // test images (renode-minimal): the on-target std::net suite deliberately
     // leaks sockets while pinning close/timeout bugs (a leaked socket's rx/tx
@@ -223,6 +262,8 @@ fn main() -> ! {
     let xns = xous_names::XousNames::new().unwrap();
     let net_sid = xns.register_name(api::SERVER_NAME_NET, None).expect("can't register server");
     let net_conn = xous::connect(net_sid).unwrap();
+    #[cfg(feature = "esp32s31")]
+    esp32s31::com_shim::set_net_connection(net_conn);
     log::trace!("registered with NS -- {:?}", net_sid);
 
     // bring the EC into a sane state for the network -- that is, reset the EC
@@ -276,7 +317,7 @@ fn main() -> ! {
     MAC_ADDRESS_LSB.store(u32::from_be_bytes(hw_config.mac[2..6].try_into().unwrap()), Ordering::SeqCst);
     MAC_ADDRESS_MSB.store(u16::from_be_bytes(hw_config.mac[0..2].try_into().unwrap()), Ordering::SeqCst);
     let mac_unchecked: HardwareAddress = EthernetAddress(hw_config.mac).into();
-    let mut config = if !mac_unchecked.is_unicast() {
+    let mut config = if mac_unchecked.is_unicast() {
         Config::new(mac_unchecked)
     } else {
         let mut fake_mac = [0u8; 6];
@@ -298,7 +339,22 @@ fn main() -> ! {
         log::trace!("{}", _printer);
     });
     let device_caps = device.capabilities();
-    let mut iface = Interface::new(config, &mut device, Instant::from_millis(timer.elapsed_ms() as i64));
+    let mut iface = Interface::new(config, &mut device, Instant::from_millis(monotonic_ms(&timer) as i64));
+    #[cfg(feature = "esp32s31")]
+    {
+        let mac = hw_config.mac;
+        let eui = [mac[0] ^ 2, mac[1], mac[2], 0xff, 0xfe, mac[3], mac[4], mac[5]];
+        let link_local = Ipv6Address::new(
+            0xfe80, 0, 0, 0,
+            u16::from_be_bytes([eui[0], eui[1]]),
+            u16::from_be_bytes([eui[2], eui[3]]),
+            u16::from_be_bytes([eui[4], eui[5]]),
+            u16::from_be_bytes([eui[6], eui[7]]),
+        );
+        iface.update_ip_addrs(|addrs| {
+            addrs.push(IpCidr::new(IpAddress::Ipv6(link_local), 64)).unwrap();
+        });
+    }
 
     // Create sockets
     let icmp_rx_buffer = icmp::PacketBuffer::new(vec![icmp::PacketMetadata::EMPTY], vec![0; 256]);
@@ -307,6 +363,8 @@ fn main() -> ! {
 
     let mut sockets = SocketSet::new(vec![]);
     let icmp_handle = sockets.add(icmp_socket);
+    #[cfg(feature = "esp32s31")]
+    let mut dhcp_handle: Option<SocketHandle> = None;
     {
         // put in a block to retire the icmp_socket variable in this scope
         let icmp_socket = sockets.get_mut::<icmp::Socket>(icmp_handle);
@@ -433,7 +491,7 @@ fn main() -> ! {
                         iface = Interface::new(
                             config,
                             &mut device,
-                            Instant::from_millis(timer.elapsed_ms() as i64),
+                            Instant::from_millis(monotonic_ms(&timer) as i64),
                         );
                         config_valid = true;
                     } else {
@@ -482,12 +540,17 @@ fn main() -> ! {
                 &mut dns_ipv4_hook,
             );
         }
-        let now = timer.elapsed_ms();
+        let now = monotonic_ms(&timer);
         let timestamp = Instant::from_millis(now as i64);
+        #[cfg(not(feature = "esp32s31"))]
         let deadline = match iface.poll_at(timestamp, &sockets) {
             Some(poll_at) if timestamp < poll_at => poll_at - timestamp,
-            _ => Duration::from_millis(NET_DEFAULT_POLL_MS),
+            Some(_) => Duration::from_millis(0),
+            None => Duration::from_millis(NET_DEFAULT_POLL_MS),
         };
+        #[cfg(feature = "esp32s31")]
+        let msg_or_timeout = core_rx.recv_timeout(std::time::Duration::from_millis(1));
+        #[cfg(not(feature = "esp32s31"))]
         let msg_or_timeout = core_rx.recv_timeout(std::time::Duration::from_millis(deadline.millis()));
         let mut msg = match msg_or_timeout {
             Ok(m) => m,
@@ -544,10 +607,10 @@ fn main() -> ! {
                     unsafe { Buffer::from_memory_message_mut(msg.body.memory_message_mut().unwrap()) };
                 let mut pkt = buf.to_original::<NetPingPacket, _>().unwrap();
 
-                let timestamp = Instant::from_millis(timer.elapsed_ms() as i64);
+                let timestamp = Instant::from_millis(monotonic_ms(&timer) as i64);
                 iface.poll(timestamp, &mut device, &mut sockets);
 
-                let timestamp = Instant::from_millis(timer.elapsed_ms() as i64);
+                let timestamp = Instant::from_millis(monotonic_ms(&timer) as i64);
                 let socket = sockets.get_mut::<icmp::Socket>(icmp_handle);
                 if !socket.is_open() {
                     socket.bind(icmp::Endpoint::Ident(PING_IDENT)).unwrap();
@@ -592,7 +655,7 @@ fn main() -> ! {
                     );
                     // this code will guarantee the sequence number goes up, but if multiple concurrent
                     // pings are in progress, they may not be directly in sequence. This is OK.
-                    let now = timer.elapsed_ms();
+                    let now = monotonic_ms(&timer);
                     if let Some(queue) = ping_destinations.get_mut(&conn) {
                         queue.insert(seq, now);
                     } else {
@@ -1251,9 +1314,10 @@ fn main() -> ! {
                                 }
                                 ComIntSources::WlanRxReady => {
                                     activity_interval.store(0, Ordering::Relaxed); // reset the activity interval to 0
-                                    if let Some(_config) = net_config {
-                                        if let Some(rxlen) = maybe_rxlen {
-                                            match device.get_mut().push_rx_avail(rxlen) {
+                                    if cfg!(feature = "esp32s31") || net_config.is_some() {
+                                        if let Some(_rxlen) = maybe_rxlen {
+                                            #[cfg(not(feature = "esp32s31"))]
+                                            match device.get_mut().push_rx_avail(_rxlen) {
                                                 None => {} /* log::info!("pushed {} bytes avail to iface", */
                                                 // rxlen),
                                                 Some(_) => log::warn!(
@@ -1348,9 +1412,50 @@ fn main() -> ! {
             }),
             Some(Opcode::NetPump) => msg_scalar_unpack!(msg, _, _, _, _, {
                 log::trace!("NetPump");
-                let now = timer.elapsed_ms();
+                #[cfg(feature = "esp32s31")]
+                {
+                    esp32s31::com_shim::drain_rx();
+                    if let Some(rxlen) = esp32s31::com_shim::pending_rx_len() {
+                        let _ = device.get_mut().push_rx_avail(rxlen);
+                    }
+                }
+                let now = monotonic_ms(&timer);
                 let timestamp = Instant::from_millis(now as i64);
-                if !iface.poll(timestamp, &mut device, &mut sockets) {
+                let sockets_changed = iface.poll(timestamp, &mut device, &mut sockets);
+                #[cfg(feature = "esp32s31")]
+                {
+                    if dhcp_handle.is_none() && esp32s31::com_shim::link_state() == com_rs::LinkState::Connected {
+                        dhcp_handle = Some(sockets.add(dhcpv4::Socket::new()));
+                        log::info!("esp-wifi: starting DHCP client");
+                    }
+                    if let Some(handle) = dhcp_handle {
+                        match sockets.get_mut::<dhcpv4::Socket>(handle).poll() {
+                    Some(dhcpv4::Event::Configured(config)) => {
+                        let msb = MAC_ADDRESS_MSB.load(Ordering::SeqCst).to_be_bytes();
+                        let lsb = MAC_ADDRESS_LSB.load(Ordering::SeqCst).to_be_bytes();
+                        let prefix = config.address.prefix_len();
+                        let mask = if prefix == 0 { [0; 4] } else { (u32::MAX << (32 - prefix)).to_be_bytes() };
+                        let mut dns = config.dns_servers.iter();
+                        let lease = Ipv4Conf {
+                            dhcp: com_rs::DhcpState::Bound,
+                            mac: [msb[0], msb[1], lsb[0], lsb[1], lsb[2], lsb[3]],
+                            addr: config.address.address().0,
+                            gtwy: config.router.map(|router| router.0).unwrap_or([0; 4]),
+                            mask,
+                            dns1: dns.next().map(|server| server.0).unwrap_or([0; 4]),
+                            dns2: dns.next().map(|server| server.0).unwrap_or([0; 4]),
+                        };
+                        log::info!("esp-wifi: DHCP lease acquired: {:?}", lease);
+                        esp32s31::com_shim::report_ipv4(lease);
+                    }
+                    Some(dhcpv4::Event::Deconfigured) => {
+                        log::warn!("esp-wifi: DHCP lease lost");
+                    }
+                    None => {}
+                        }
+                    }
+                }
+                if !sockets_changed {
                     // nothing to do, continue on.
                     log::debug!("No change to socket readiness");
                     continue;
