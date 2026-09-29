@@ -51,7 +51,7 @@ impl From<UartType> for u32 {
 
 // ////////////////////////////////// OPCODES
 #[derive(Debug, num_derive::FromPrimitive, num_derive::ToPrimitive)]
-pub(crate) enum Opcode {
+pub enum Opcode {
     /// not tested - set CRG parameters
     CrgMode, //(ClockMode),
 

@@ -39,11 +39,19 @@ use trng::*;
 /////////////////////////// Command shell integration
 pub struct CommonEnv {
     llio: llio::Llio,
+    // The `com` service is the Precursor ecosystem-manager (I2C) tunnel: its
+    // server is gated to precursor/renode and is absent from the ESP32-S31
+    // image. Connecting to it eagerly blocks forever, because the client uses
+    // xous_names::request_connection_blocking and the name never resolves --
+    // which stalled shellchat before its message loop and made every command
+    // silently do nothing. The EC-backed commands are gated out below.
     com: com::Com,
     ticktimer: ticktimer_server::Ticktimer,
     gam: gam::Gam,
     cb_registrations: HashMap<u32, String>,
     trng: Trng,
+    // The WF200 connection manager: no net service in the ESP32-S31 image, and
+    // the constructor blocks until that name resolves.
     netmgr: net::NetManager,
     #[allow(dead_code)]
     xns: xous_names::XousNames,
@@ -86,7 +94,11 @@ impl CommonEnv {
 ///// 1. add your module here, and pull its namespace into the local crate
 mod echo;
 use echo::*;
+// The sleep command drives the Precursor ecosystem manager (ship mode, boost,
+// standby current, power rails). There is no EC on the ESP32-S31.
+#[cfg(not(feature = "esp32s31"))]
 mod sleep;
+#[cfg(not(feature = "esp32s31"))]
 use sleep::*;
 mod sensors;
 use sensors::*;
@@ -95,15 +107,23 @@ mod rtc_cmd;
 use rtc_cmd::*;
 mod vibe;
 use vibe::*;
+// SSID queries go through the WF200 radio over the EC tunnel.
+#[cfg(not(feature = "esp32s31"))]
 mod ssid;
+#[cfg(not(feature = "esp32s31"))]
 use ssid::*;
 mod ver;
 use ver::*;
 //mod audio;    use audio::*; // this command is currently contra-indicated with PDDB, as the test audio
 // currently overlaps the PDDB space. We'll fix this eventually, but for now, let's switch to PDDB mode.
+// Backlight and the accelerometer are both driven through the EC tunnel.
+#[cfg(not(feature = "esp32s31"))]
 mod backlight;
+#[cfg(not(feature = "esp32s31"))]
 use backlight::*;
+#[cfg(not(feature = "esp32s31"))]
 mod accel;
+#[cfg(not(feature = "esp32s31"))]
 use accel::*;
 #[cfg(feature = "dbg-ecupdate")]
 mod ecup;
@@ -114,22 +134,43 @@ use trng_cmd::*;
 mod console;
 use console::*;
 //mod memtest;  use memtest::*;
+// `keys` exercises the spinor SoC-token slot and the root-key service; neither
+// the root-keys server nor the crypto engine is in the ESP32-S31 image, and the
+// keystore client blocks until those names resolve.
+#[cfg(not(feature = "esp32s31"))]
 mod keys;
+#[cfg(not(feature = "esp32s31"))]
 use keys::*;
+// WLAN means the WF200 radio behind the EC tunnel.
 mod wlan;
 use wlan::*;
+// The JTAG command drives the JTAG bridge service, absent on this board.
+#[cfg(not(feature = "esp32s31"))]
 mod jtag_cmd;
+#[cfg(not(feature = "esp32s31"))]
 use jtag_cmd::*;
 mod net_cmd;
 use net_cmd::*;
+// The pddb management commands need the full PDDB client API (gen1/gen2);
+// on minimal targets like the ESP32-S31 the PDDB service is absent.
+#[cfg(not(feature = "esp32s31"))]
 mod pddb_cmd;
+#[cfg(not(feature = "esp32s31"))]
 use pddb_cmd::*;
+// The `usb` command drives the USB *device* gadget (Precursor presenting itself
+// as a HID/FIDO peripheral). That service is absent here: this board runs the
+// DWC2 core as a host, driven by the keyboard service.
+#[cfg(not(feature = "esp32s31"))]
 mod usb;
+#[cfg(not(feature = "esp32s31"))]
 use usb::*;
 
+// The `test` command exercises EC, WF200, audio-codec and PDDB hardware.
 #[cfg(not(feature = "no-codec"))]
+#[cfg(not(feature = "esp32s31"))]
 mod test;
 #[cfg(not(feature = "no-codec"))]
+#[cfg(not(feature = "esp32s31"))]
 use test::*;
 
 #[cfg(feature = "tts")]
@@ -156,25 +197,32 @@ pub struct CmdEnv {
     common_env: CommonEnv,
     lastverb: String,
     ///// 2. declare storage for your command here.
+    #[cfg(not(feature = "esp32s31"))]
     sleep_cmd: Sleep,
     sensors_cmd: Sensors,
     //callback_cmd: CallBack,
     rtc_cmd: RtcCmd,
     vibe_cmd: Vibe,
+    #[cfg(not(feature = "esp32s31"))]
     ssid_cmd: Ssid,
     //audio_cmd: Audio,
     #[cfg(feature = "dbg-ecupdate")]
     ecup_cmd: EcUpdate,
     trng_cmd: TrngCmd,
     //memtest_cmd: Memtest,
+    #[cfg(not(feature = "esp32s31"))]
     keys_cmd: Keys,
+    #[cfg(not(feature = "esp32s31"))]
     jtag_cmd: JtagCmd,
     net_cmd: NetCmd,
+    #[cfg(not(feature = "esp32s31"))]
     pddb_cmd: PddbCmd,
     wlan_cmd: Wlan,
+    #[cfg(not(feature = "esp32s31"))]
     usb_cmd: Usb,
 
     #[cfg(not(feature = "no-codec"))]
+    #[cfg(not(feature = "esp32s31"))]
     test_cmd: Test,
 
     #[cfg(feature = "tts")]
@@ -210,15 +258,26 @@ impl CmdEnv {
 
         // _ prefix allows us to leave the `mut` here without creating a warning.
         // the `mut` option is needed for some features.
+        // Each of these connects to a named service, and the client
+        // constructors BLOCK until the name resolves (xous_names
+        // request_connection_blocking). On esp32s31 the `com` service (the
+        // Precursor ecosystem-manager tunnel) is not in the image at all, so
+        // an eager connection here stalls the whole app before it reaches its
+        // message loop. Hoisted out of the literal so the platform gate is explicit.
+        let llio = llio::Llio::new(&xns);
+        let com = com::Com::new(&xns).expect("could't connect to COM");
+        let gam = gam::Gam::new(&xns).expect("couldn't connect to GAM");
+        let trng = Trng::new(&xns).unwrap();
+        let netmgr = net::NetManager::new();
         let mut _common = CommonEnv {
-            llio: llio::Llio::new(&xns),
-            com: com::Com::new(&xns).expect("could't connect to COM"),
+            llio,
+            com,
             ticktimer,
-            gam: gam::Gam::new(&xns).expect("couldn't connect to GAM"),
+            gam,
             cb_registrations: HashMap::new(),
-            trng: Trng::new(&xns).unwrap(),
+            trng,
             xns: xous_names::XousNames::new().unwrap(),
-            netmgr: net::NetManager::new(),
+            netmgr,
             boot_instant: std::time::Instant::now(),
             #[cfg(feature = "shellperf")]
             perf_csr: AtomicCsr::new(perf_csr.as_mut_ptr() as *mut u32),
@@ -238,18 +297,22 @@ impl CmdEnv {
         let soc_ver = _common.llio.soc_gitrev().unwrap();
         log::info!("SoC git rev {}", soc_ver.to_string());
         log::info!("{}PDDB.DNA,{:x},{}", BOOKEND_START, _common.llio.soc_dna().unwrap(), BOOKEND_END);
-        let (rev, dirty) = _common.com.get_ec_git_rev().unwrap();
-        let dirtystr = if dirty { "dirty" } else { "clean" };
-        log::info!("EC gateware git commit: {:x}, {}", rev, dirtystr);
-        let ec_ver = _common.com.get_ec_sw_tag().unwrap();
-        log::info!("EC sw tag: {}", ec_ver.to_string());
-        let wf_ver = _common.com.get_wf200_fw_rev().unwrap();
-        log::info!("WF200 fw rev {}.{}.{}", wf_ver.maj, wf_ver.min, wf_ver.rev);
+        #[cfg(not(feature = "esp32s31"))]
+        {
+            let (rev, dirty) = _common.com.get_ec_git_rev().unwrap();
+            let dirtystr = if dirty { "dirty" } else { "clean" };
+            log::info!("EC gateware git commit: {:x}, {}", rev, dirtystr);
+            let ec_ver = _common.com.get_ec_sw_tag().unwrap();
+            log::info!("EC sw tag: {}", ec_ver.to_string());
+            let wf_ver = _common.com.get_wf200_fw_rev().unwrap();
+            log::info!("WF200 fw rev {}.{}.{}", wf_ver.maj, wf_ver.min, wf_ver.rev);
+        }
 
         CmdEnv {
             common_env: _common,
             lastverb: String::new(),
             ///// 3. initialize your storage, by calling new()
+            #[cfg(not(feature = "esp32s31"))]
             sleep_cmd: {
                 log::debug!("sleep");
                 Sleep::new(&xns)
@@ -267,6 +330,7 @@ impl CmdEnv {
                 log::debug!("vibe");
                 Vibe::new()
             },
+            #[cfg(not(feature = "esp32s31"))]
             ssid_cmd: {
                 log::debug!("ssid");
                 Ssid::new()
@@ -279,10 +343,12 @@ impl CmdEnv {
                 TrngCmd::new()
             },
             //memtest_cmd: memtest,
+            #[cfg(not(feature = "esp32s31"))]
             keys_cmd: {
                 log::debug!("keys");
                 Keys::new(&xns)
             },
+            #[cfg(not(feature = "esp32s31"))]
             jtag_cmd: {
                 log::debug!("jtag");
                 JtagCmd::new(&xns)
@@ -291,6 +357,7 @@ impl CmdEnv {
                 log::debug!("net");
                 NetCmd::new(&xns)
             },
+            #[cfg(not(feature = "esp32s31"))]
             pddb_cmd: {
                 log::debug!("pddb");
                 PddbCmd::new(&xns)
@@ -299,12 +366,14 @@ impl CmdEnv {
                 log::debug!("wlan");
                 Wlan::new()
             },
+            #[cfg(not(feature = "esp32s31"))]
             usb_cmd: {
                 log::debug!("usb");
                 Usb::new()
             },
 
             #[cfg(not(feature = "no-codec"))]
+            #[cfg(not(feature = "esp32s31"))]
             test_cmd: {
                 log::debug!("test");
                 Test::new(&xns)
@@ -332,34 +401,45 @@ impl CmdEnv {
 
         let mut echo_cmd = Echo {}; // this command has no persistent storage, so we can "create" it every time we call dispatch (but it's a zero-cost absraction so this doesn't actually create any instructions)
         let mut ver_cmd = Ver {};
+        #[cfg(not(feature = "esp32s31"))]
         let mut backlight_cmd = Backlight {};
+        #[cfg(not(feature = "esp32s31"))]
         let mut accel_cmd = Accel {};
         let mut console_cmd = Console {};
         let commands: &mut [&mut dyn ShellCmdApi] = &mut [
             ///// 4. add your command to this array, so that it can be looked up and dispatched
             &mut echo_cmd,
+            #[cfg(not(feature = "esp32s31"))]
             &mut self.sleep_cmd,
             &mut self.sensors_cmd,
             //&mut self.callback_cmd,
             &mut self.rtc_cmd,
             &mut self.vibe_cmd,
+            #[cfg(not(feature = "esp32s31"))]
             &mut self.ssid_cmd,
             &mut ver_cmd,
             //&mut self.audio_cmd,
+            #[cfg(not(feature = "esp32s31"))]
             &mut backlight_cmd,
+            #[cfg(not(feature = "esp32s31"))]
             &mut accel_cmd,
             #[cfg(feature = "dbg-ecupdate")]
             &mut self.ecup_cmd,
             &mut self.trng_cmd,
             &mut console_cmd,
             // &mut self.memtest_cmd,
+            #[cfg(not(feature = "esp32s31"))]
             &mut self.keys_cmd,
             &mut self.wlan_cmd,
+            #[cfg(not(feature = "esp32s31"))]
             &mut self.jtag_cmd,
             &mut self.net_cmd,
+            #[cfg(not(feature = "esp32s31"))]
             &mut self.pddb_cmd,
+            #[cfg(not(feature = "esp32s31"))]
             &mut self.usb_cmd,
             #[cfg(not(feature = "no-codec"))]
+            #[cfg(not(feature = "esp32s31"))]
             &mut self.test_cmd,
             #[cfg(feature = "tts")]
             &mut self.tts_cmd,

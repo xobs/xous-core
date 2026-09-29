@@ -132,6 +132,7 @@ impl ContextManager {
         info!("acquiring connection to IMEF...");
         let mut imef = ime_plugin_api::ImeFrontEnd::new(&xns).expect("Couldn't connect to IME front end");
         imef.hook_listener_callback(imef_cb).expect("couldn't request events from IMEF");
+        log::info!("gam: imef connected");
         ContextManager {
             tm: TokenManager::new(&xns),
             contexts: HashMap::new(),
@@ -167,13 +168,16 @@ impl ContextManager {
         canvases: &mut HashMap<Gid, Canvas>,
         registration: UxRegistration,
     ) -> Option<[u32; 4]> {
+        log::info!("ctx: claim_token start for {}", registration.app_name.as_str());
         let maybe_token = self.tm.claim_token(registration.app_name.as_str());
+        log::info!("ctx: claim_token done");
         if let Some(token) = maybe_token {
             match registration.ux_type {
                 UxType::Chat => {
                     let mut chatlayout = ChatLayout::init(&gfx, &trng, status_cliprect, canvases)
                         .expect("couldn't create chat layout");
                     // default to off-screen for all layouts
+                    log::info!("ctx: chatlayout created");
                     chatlayout.set_visibility_state(false, canvases);
                     let ux_context = UxContext {
                         layout: UxLayout::ChatLayout(chatlayout),
@@ -197,6 +201,7 @@ impl ContextManager {
                         pred_token: None,
                     };
                     self.contexts.insert(token, ux_context);
+                    log::info!("ctx: ux_context inserted");
                 }
                 UxType::Menu => {
                     let mut menulayout =

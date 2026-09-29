@@ -39,6 +39,7 @@ chrono = "0.4.33"
 precursor = ["utralib/precursor"]
 hosted = ["utralib/hosted"]
 renode = ["utralib/renode"]
+esp32s31 = ["utralib/esp32s31"]
 debugprint = []
 wfi_off = [
 ] # useful for serial port debugging, forces power on so the UART characters can finish printing

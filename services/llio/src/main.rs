@@ -9,6 +9,11 @@ mod llio_hw;
 #[cfg(any(feature = "precursor", feature = "renode"))]
 use llio_hw::*;
 
+#[cfg(feature = "esp32s31")]
+mod llio_esp32s31;
+#[cfg(feature = "esp32s31")]
+use llio_esp32s31::*;
+
 #[cfg(not(target_os = "xous"))]
 mod llio_hosted;
 use std::sync::Arc;
@@ -32,6 +37,7 @@ enum PumpOp {
     Pump,
 }
 
+#[cfg(any(feature = "precursor", feature = "renode"))]
 fn i2c_thread(i2c_sid: xous::SID, power_csr_raw: u32, wfi_state: Arc<AtomicBool>) {
     let xns = xous_names::XousNames::new().unwrap();
 
@@ -64,16 +70,75 @@ fn i2c_thread(i2c_sid: xous::SID, power_csr_raw: u32, wfi_state: Arc<AtomicBool>
         let target_msb = target_msb.clone();
         let target_lsb = target_lsb.clone();
         move || {
+            // ESP32-S31: lazy ticktimer connection (boot-order race; see
+            // gam).  A blocking Connect here can park this thread while
+            // PID2 is still starved of scheduler time; try-connect per
+            // pump instead.
+            #[cfg(feature = "esp32s31")]
+            let mut tt: Option<xous::CID> = None;
+            #[cfg(not(feature = "esp32s31"))]
             let tt = ticktimer_server::Ticktimer::new().unwrap();
             loop {
                 let msg = xous::receive_message(run_sid).unwrap();
                 match FromPrimitive::from_usize(msg.body.id()) {
                     Some(PumpOp::Pump) => msg_scalar_unpack!(msg, _, _, _, _, {
+                        #[cfg(feature = "esp32s31")]
+                        {
+                            if tt.is_none() {
+                                tt = xous::try_connect(
+                                    xous::SID::from_bytes(b"ticktimer-server").unwrap(),
+                                )
+                                .ok();
+                            }
+                            if let Some(conn) = tt {
+                                let _ = xous::send_message(
+                                    conn,
+                                    xous::Message::new_blocking_scalar(
+                                        ticktimer_server::api::Opcode::SleepMs as usize,
+                                        POLL_INTERVAL_MS,
+                                        0,
+                                        0,
+                                        0,
+                                    ),
+                                );
+                            } else {
+                                let mut n = POLL_INTERVAL_MS.min(500) * 600_000usize;
+                                while n != 0 {
+                                    n -= 1;
+                                    core::hint::spin_loop();
+                                }
+                            }
+                        }
+                        #[cfg(not(feature = "esp32s31"))]
                         tt.sleep_ms(POLL_INTERVAL_MS).unwrap();
                         if run.load(Ordering::SeqCst) {
                             let target_time = target_lsb.load(Ordering::SeqCst) as u64
                                 | (target_msb.load(Ordering::SeqCst) as u64) << 32;
-                            if tt.elapsed_ms() >= target_time {
+                            #[cfg(feature = "esp32s31")]
+                            let now_ms = match tt {
+                                Some(conn) => xous::send_message(
+                                    conn,
+                                    xous::Message::new_blocking_scalar(
+                                        ticktimer_server::api::Opcode::ElapsedMs as usize,
+                                        0,
+                                        0,
+                                        0,
+                                        0,
+                                    ),
+                                )
+                                .map(|m| {
+                                    if let xous::Result::Scalar2(upper, lower) = m {
+                                        upper as u64 | ((lower as u64) << 32)
+                                    } else {
+                                        0
+                                    }
+                                })
+                                .unwrap_or(0),
+                                None => 0,
+                            };
+                            #[cfg(not(feature = "esp32s31"))]
+                            let now_ms = tt.elapsed_ms();
+                            if now_ms >= target_time {
                                 try_send_message(
                                     main_cid,
                                     Message::new_scalar(
@@ -287,6 +352,10 @@ fn main() -> ! {
     let i2c_sid = xns.register_name(api::SERVER_NAME_I2C, Some(2)).expect("can't register I2C thread");
     #[cfg(not(target_os = "xous"))]
     let i2c_sid = xns.register_name(api::SERVER_NAME_I2C, Some(1)).expect("can't register I2C thread");
+    // M0 (esp32s31): no external I2C peripheral is driven yet; register the name so
+    // opcodes referencing i2c_sid compile, but no I2C thread is spawned.
+    #[cfg(all(feature = "esp32s31", target_os = "xous"))]
+    let i2c_sid = xns.register_name(api::SERVER_NAME_I2C, Some(1)).expect("can't register I2C thread");
 
     // Create a new llio object
     let handler_conn = xous::connect(llio_sid).expect("can't create IRQ handler connection");
@@ -296,6 +365,7 @@ fn main() -> ! {
 
     log::debug!("registered I2C thread with NS -- {:?}", i2c_sid);
     let wfi_state = Arc::new(AtomicBool::new(false));
+    #[cfg(any(feature = "precursor", feature = "renode"))]
     let _ = thread::spawn({
         let i2c_sid = i2c_sid.clone();
         let wfi_state = wfi_state.clone();
@@ -324,7 +394,51 @@ fn main() -> ! {
 
     // create a self-connection to I2C to handle the public, non-security sensitive RTC API calls
     let mut i2c = llio::I2c::new(&xns);
+    // ESP32-S31: lazy ticktimer connection (boot-order race; see gam).
+    // Try-connect on first use; spin instead of sleeping until the
+    // ticktimer server exists.
+    #[cfg(feature = "esp32s31")]
+    let mut tt: Option<xous::CID> = None;
+    #[cfg(feature = "esp32s31")]
+    macro_rules! tt_sleep { ($ms:expr) => {{
+        if tt.is_none() {
+            tt = xous::try_connect(xous::SID::from_bytes(b"ticktimer-server").unwrap()).ok();
+        }
+        if let Some(conn) = tt {
+            let _ = xous::send_message(
+                conn,
+                xous::Message::new_blocking_scalar(
+                    ticktimer_server::api::Opcode::SleepMs as usize, $ms, 0, 0, 0),
+            );
+        } else {
+            let mut n = ($ms).min(500) * 600_000usize;
+            while n != 0 { n -= 1; core::hint::spin_loop(); }
+        }
+    }}}
+    #[cfg(feature = "esp32s31")]
+    macro_rules! tt_elapsed { () => {{
+        if tt.is_none() {
+            tt = xous::try_connect(xous::SID::from_bytes(b"ticktimer-server").unwrap()).ok();
+        }
+        match tt {
+            Some(conn) => xous::send_message(
+                conn,
+                xous::Message::new_blocking_scalar(
+                    ticktimer_server::api::Opcode::ElapsedMs as usize, 0, 0, 0, 0),
+            )
+            .map(|m| if let xous::Result::Scalar2(upper, lower) = m {
+                upper as u64 | ((lower as u64) << 32)
+            } else { 0 })
+            .unwrap_or(0),
+            None => 0,
+        }
+    }}}
+    #[cfg(not(feature = "esp32s31"))]
     let tt = ticktimer_server::Ticktimer::new().unwrap();
+    #[cfg(not(feature = "esp32s31"))]
+    macro_rules! tt_sleep { ($ms:expr) => { tt.sleep_ms($ms).unwrap(); } }
+    #[cfg(not(feature = "esp32s31"))]
+    macro_rules! tt_elapsed { () => { tt.elapsed_ms() } }
 
     // a variable to track if the EC has been registered as ready. This should be set by a call from
     // whatever handles the EC updating routine: it is responsible for checking if the EC is up to date,
@@ -557,7 +671,7 @@ fn main() -> ! {
                     xous::return_scalar2(msg.sender, latest_activity as usize, period as usize)
                         .expect("couldn't return activity");
                 }
-                #[cfg(not(target_os = "xous"))] // fake an activity
+                #[cfg(any(not(target_os = "xous"), feature = "esp32s31"))] // fake an activity
                 {
                     let period = 12_000;
                     xous::return_scalar2(msg.sender, latest_activity as usize, period as usize)
@@ -643,7 +757,7 @@ fn main() -> ! {
                             i2c.i2c_mutex_release();
                             // give it a short pause before trying again, to avoid hammering the I2C bus at
                             // busy times
-                            tt.sleep_ms(38).unwrap();
+                            tt_sleep!(38);
 
                             xous::return_scalar2(msg.sender, 0x8000_0000, 0)
                                 .expect("couldn't return to caller");
@@ -658,7 +772,7 @@ fn main() -> ! {
                             unsafe {
                                 i2c.i2c_driver_reset();
                             }
-                            tt.sleep_ms(37).unwrap(); // short pause in case the upset was caused by too much activity
+                            tt_sleep!(37); // short pause in case the upset was caused by too much activity
 
                             xous::return_scalar2(msg.sender, 0x8000_0000, 0)
                                 .expect("couldn't return to caller");
@@ -690,7 +804,7 @@ fn main() -> ! {
                                 i2c.i2c_driver_reset();
                             }
 
-                            tt.sleep_ms(37).unwrap(); // short pause in case the upset was caused by too much activity
+                            tt_sleep!(37); // short pause in case the upset was caused by too much activity
                             // re-acquire the mutex, because it was released by the driver reset
                             i2c.i2c_mutex_acquire();
                             let secs =
@@ -760,7 +874,13 @@ fn main() -> ! {
                 )
                 .expect("couldn't return to caller");
                 // use the tt variable so we don't get a warning
-                let _ = tt.elapsed_ms();
+                let _ = tt_elapsed!();
+            }),
+            // M0 (esp32s31): no RTC is wired up yet; report zero so callers don't hang.
+            // M2/M3: back this with the on-chip RTC.
+            #[cfg(all(feature = "esp32s31", target_os = "xous"))]
+            Some(Opcode::GetRtcValue) => msg_blocking_scalar_unpack!(msg, _, _, _, _, {
+                xous::return_scalar2(msg.sender, 0, 0).expect("couldn't return to caller");
             }),
             Some(Opcode::Quit) => {
                 log::info!("Received quit opcode, exiting.");

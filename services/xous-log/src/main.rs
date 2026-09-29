@@ -6,6 +6,8 @@ use xous_api_log::api;
 #[macro_use]
 mod platform;
 
+mod cursor;
+
 use core::fmt::Write;
 
 use num_traits::FromPrimitive;
@@ -43,26 +45,17 @@ fn usb_send_str(conn: xous::CID, s: &str) {
     }
 }
 
-fn reader_thread(arg: usize) {
-    let output = unsafe { &mut *(arg as *mut implementation::OutputWriter) };
-    writeln!(output, "LOG: Xous Logging Server starting up...").ok();
-    let server_addr = xous::create_server_with_address(b"xous-log-server ").expect("create server");
-    writeln!(output, "LOG: Server listening on address {:?}", server_addr).ok();
-    #[cfg(feature = "usb")]
-    let mut usb_serial: Option<xous::CID> = None;
-    // use a stack-allocated string to ensure no heap thrashing results from String manipulations
-    #[cfg(feature = "usb")]
-    let mut usb_str = String::new();
 
-    println!("LOG: my PID is {}", xous::process::id());
-    let mut counter: usize = 0;
-    loop {
-        if counter.trailing_zeros() >= 12 {
-            writeln!(output, "LOG: Counter tick: {}", counter).unwrap();
-        }
-        counter += 1;
-        // writeln!(output, "LOG: Waiting for an event...").unwrap();
-        let envelope = xous::syscall::receive_message(server_addr).expect("couldn't get address");
+/// Process one message. Extracted from the reader loop so the loop can
+/// catch_unwind around it: a panic in handling must not kill the reader
+/// thread (every service blocks on this server - a dead reader wedges the
+/// whole system).
+fn handle_message(
+    envelope: xous::MessageEnvelope,
+    output: &mut implementation::OutputWriter,
+    #[cfg(feature = "usb")] usb_serial: &mut Option<xous::CID>,
+    #[cfg(feature = "usb")] usb_str: &mut String,
+) {
         let sender = envelope.sender;
         if let Some(opcode) = FromPrimitive::from_usize(envelope.body.id()) {
             if let Some(mem) = envelope.body.memory_message() {
@@ -118,7 +111,7 @@ fn reader_thread(arg: usize) {
                         }
                         writeln!(output, ")").ok();
                         #[cfg(feature = "usb")]
-                        if let Some(conn) = usb_serial {
+                        if let Some(conn) = *usb_serial {
                             if usb_str.len() > 0 {
                                 // test length so we aren't constantly copying 4096 bytes of 0's clearing an
                                 // already cleared structure.
@@ -159,6 +152,18 @@ fn reader_thread(arg: usize) {
                         if buffer_start_offset + buffer_length >= mem.buf.len() {
                             buffer_length = mem.buf.len() - buffer_start_offset;
                         }
+                        // NOTE: must use the raw writer, not `println!` - inside
+                        // this service a `println!` is a StandardOutput lend back
+                        // to itself, which self-deadlocks.
+                        writeln!(
+                            output,
+                            "LG: stdout buflen={} off={} valid={} len={}",
+                            mem.buf.len(),
+                            mem.offset.map(|o| o.get()).unwrap_or(0),
+                            mem.valid.map(|v| v.get()).unwrap_or(0),
+                            buffer_length
+                        )
+                        .ok();
 
                         // Safe because we validated the offsets above
                         let buffer = unsafe {
@@ -176,7 +181,7 @@ fn reader_thread(arg: usize) {
                         // TODO: If the buffer is mutable, set `length` to 0.
 
                         #[cfg(feature = "usb")]
-                        if let Some(conn) = usb_serial {
+                        if let Some(conn) = *usb_serial {
                             // safety: this routine will just blow up if you try to pass non utf-8 to it,
                             // so it's not very safe. On the other hand, it's fast and shame on you for
                             // sending non-utf8 to this API.
@@ -195,7 +200,7 @@ fn reader_thread(arg: usize) {
                     1000 => {
                         writeln!(output, "PANIC in PID {}:", sender_pid).unwrap();
                         #[cfg(feature="usb")]
-                        if let Some(conn) = usb_serial {
+                        if let Some(conn) = *usb_serial {
                             usb_send_str(conn, &format!("PANIC in PID {}:", sender_pid));
                         }
                     },
@@ -230,14 +235,14 @@ fn reader_thread(arg: usize) {
                         // safety: this definitely blows up if you send illegal characters here. But if you're
                         // doing that, we really don't have any mechanism to handle that since this is the panic handler.
                         // Erring on the side of simplicity/"get any message out" versus correctness for this API.
-                        if let Some(conn) = usb_serial {
+                        if let Some(conn) = *usb_serial {
                             usb_send_str(conn, unsafe{std::str::from_utf8_unchecked(&output_bfr[..total_chars])});
                         }
                     }
                     1200 => {
                         writeln!(output, "Terminating process").unwrap();
                         #[cfg(feature="usb")]
-                        if let Some(conn) = usb_serial {
+                        if let Some(conn) = *usb_serial {
                             usb_send_str(conn, "Terminating process");
                         }
                     },
@@ -313,10 +318,85 @@ fn reader_thread(arg: usize) {
             )
             .unwrap();
         }
+
+}
+
+static mut SERVER_ADDR: xous::SID = xous::SID::from_u32(0, 0, 0, 0);
+
+fn reader_thread(arg: usize) {
+    let server_addr = unsafe { SERVER_ADDR };
+    // A panic inside this thread must never take the log server down: every
+    // service's logger blocks on a lend to this server, so a dead reader
+    // thread wedges the entire system silently. The default panic hook
+    // routes through the log crate - a self-send that deadlocks - so panics
+    // here are caught per-message (see the loop below) after installing a
+    // direct-console hook in main().
+    let output = unsafe { &mut *(arg as *mut implementation::OutputWriter) };
+    writeln!(output, "LOG: Xous Logging Server starting up...").ok();
+    let server_addr = unsafe { SERVER_ADDR };
+    #[cfg(feature = "usb")]
+    let mut usb_serial: Option<xous::CID> = None;
+    // use a stack-allocated string to ensure no heap thrashing results from String manipulations
+    #[cfg(feature = "usb")]
+    let mut usb_str = String::new();
+
+    println!("LOG: my PID is {}", xous::process::id());
+    let mut counter: usize = 0;
+    loop {
+        if counter.trailing_zeros() >= 12 {
+            writeln!(output, "LOG: Counter tick: {}", counter).unwrap();
+        }
+        counter += 1;
+        // writeln!(output, "LOG: Waiting for an event...").unwrap();
+        let envelope = xous::syscall::receive_message(server_addr).expect("couldn't get address");
+        static mut LGOT: u32 = 0;
+        if unsafe { LGOT } < 60 {
+            unsafe { LGOT += 1 };
+            println!("LG: msg {} id={}", unsafe { LGOT }, envelope.body.id());
+        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            handle_message(
+                envelope,
+                output,
+                #[cfg(feature = "usb")]
+                &mut usb_serial,
+                #[cfg(feature = "usb")]
+                &mut usb_str,
+            );
+        }));
+        if unsafe { LGOT } < 60 {
+            println!("LG: handled {}", unsafe { LGOT });
+        }
+        if result.is_err() {
+            writeln!(
+                output,
+                "LOG: message handler panicked; record dropped, server survives"
+            )
+            .ok();
+        }
     }
 }
 
+
+/// Panic hook that writes straight to the kernel console (PlatformSpecific
+/// 0xC0DE0001) instead of the log crate. The default hook sends through the
+/// logger, which is a blocking lend to THIS server - a panic in the log
+/// server would self-deadlock and vanish silently.
+#[cfg(all(target_os = "xous", feature = "esp32s31"))]
+fn install_console_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let mut buf = [0u8; 192];
+        let mut cur = cursor::BufferWrapper::new(&mut buf);
+        use core::fmt::Write;
+        let _ = write!(cur, "LOG-SERVER PANIC: {}\r\n", info);
+        platform::implementation::console_syscall(cur.as_slice());
+    }));
+}
+#[cfg(not(all(target_os = "xous", feature = "esp32s31")))]
+fn install_console_panic_hook() {}
+
 fn main() -> ! {
+    install_console_panic_hook();
     /*
     #[cfg(baremetal)]
     {
@@ -338,6 +418,13 @@ fn main() -> ! {
     let mut writer = output.get_writer();
     println!("LOG: my PID is {}", xous::process::id());
     println!("LOG: Creating the reader thread");
+    // ESP32-S31: create the server in main() BEFORE spawning the reader.
+    // Every service's log init_wait blocks on this SID existing; creating
+    // it in the reader thread made the whole boot hostage to the reader
+    // thread being scheduled promptly (it sometimes never runs).
+    let server_addr = xous::create_server_with_address(b"xous-log-server ").expect("create server");
+    unsafe { SERVER_ADDR = server_addr };
+    println!("LOG: Server listening on address {:?}", server_addr);
     xous::create_thread_1(reader_thread, &mut writer as *mut implementation::OutputWriter as usize)
         .expect("create reader thread");
     println!("LOG: Running the output");

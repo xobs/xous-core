@@ -129,6 +129,7 @@ vexii-test = ["aes/vexii-test"]
 precursor = ["utralib/precursor", "sha2/precursor", "aes/precursor"]
 hosted = ["utralib/hosted", "sha2/hosted", "random-pick"]
 renode = ["utralib/renode", "sha2/renode", "aes/renode"]
+esp32s31 = ["utralib/esp32s31", "dns/esp32s31"]
 debugprint = []
 spinortest = [
 ] # for spinor testing. contra-indicated with PDDB, as it steals memory from the PDDB.
@@ -149,7 +150,7 @@ no-codec = []
 nettest = [] # batch network tests
 tls = ["dep:tls", "ring"]
 rootCA = ["tls/rootCA"]
-websocket = ["tls", "tungstenite", "url"]
+websocket = ["rustls", "webpki-roots", "tungstenite", "url"]
 shellperf = [
     "ring",
     "perflib",

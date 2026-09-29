@@ -32,6 +32,7 @@ rand_chacha = "0.3.1"
 precursor = ["utralib/precursor"]
 hosted = ["utralib/hosted"]
 renode = ["utralib/renode"]
+esp32s31 = ["utralib/esp32s31"]
 urandomtest = []
 ringosctest = []
 avalanchetest = []

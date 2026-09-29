@@ -51,6 +51,7 @@ gdb-stub = []
 precursor = ["utralib/precursor"]
 hosted = ["utralib/hosted"]
 renode = ["utralib/renode"]
+esp32s31 = ["utralib/esp32s31"]
 atsama5d27 = ["utralib/atsama5d27"]
 
 # turns on USB console input by default - this is hazardous for release, but required for CI
@@ -60,6 +61,10 @@ lcd-console = []
 debugprint = []  # adding this allocates the UART for debugging the logger
 logging = []     # adding this allocates the hardware UART for console interactions
 usb = ["rkyv"]
-#default = []
-default = ["logging", "usb"]
+# `usb` is deliberately OFF for this port: the LogRecord handler's USB
+# duplication path does a blocking lend to the serial-server connection that
+# was registered with the logger, and that lend never returned - it wedged the
+# log server ~2 s into boot, which in turn blocked every service that logs.
+# Console logging over the CP2102 UART (`logging`) is all this port needs.
+default = ["logging"]
 # default = ["debugprint", "logging"]

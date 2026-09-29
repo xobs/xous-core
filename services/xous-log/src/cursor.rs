@@ -15,6 +15,10 @@ impl<'a> BufferWrapper<'a> {
     pub fn len(&self) -> usize {
         self.offset
     }
+
+    pub fn as_slice(&self) -> &[u8] {
+        &self.buf[..self.offset]
+    }
 }
 
 impl<'a> core::fmt::Write for BufferWrapper<'a> {

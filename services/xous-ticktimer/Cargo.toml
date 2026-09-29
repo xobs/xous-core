@@ -41,6 +41,7 @@ atsama5d27 = []
 precursor = ["utralib/precursor", "susres/precursor", "watchdog"]
 hosted = ["utralib/hosted", "susres/hosted", "watchdog"]
 renode = ["utralib/renode", "susres/renode", "watchdog"]
+esp32s31 = ["utralib/esp32s31", "susres/esp32s31"]
 
 board-dabao = []
 board-baosec = []

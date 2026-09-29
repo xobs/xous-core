@@ -11,7 +11,7 @@ mod contexts;
 use contexts::*;
 mod bip39;
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::collections::HashMap;
 
 use api::Opcode;
@@ -30,6 +30,14 @@ use xous_ipc::Buffer;
 const INITIAL_APP_FOCUS: &'static str = gam::APP_NAME_SHELLCHAT;
 
 static CB_TO_MAIN_CONN: AtomicU32 = AtomicU32::new(0);
+/// Boot-time activation of the initial focus app, deferred out of the
+/// RegisterUx handler.  The upstream code spawns a thread that re-sends
+/// SwitchToApp to ourselves; on the esp32s31 port a std::thread spawn
+/// whose parent keeps running userspace code deadlocks (cooperative
+/// scheduler: the child is never scheduled, the parent's start-handshake
+/// spin never clears).  Stash a flag here and drain it at the top of the
+/// main loop instead, after the RegisterUx reply has gone out.
+static PENDING_FOCUS_SWITCH: AtomicBool = AtomicBool::new(false);
 fn imef_cb(s: String) {
     if CB_TO_MAIN_CONN.load(Ordering::Relaxed) != 0 {
         let cb_to_main_conn = CB_TO_MAIN_CONN.load(Ordering::Relaxed);
@@ -54,24 +62,69 @@ fn wrapped_main() -> ! {
     let xns = xous_names::XousNames::new().unwrap();
     // unlimited connections allowed; this is a gateway server
     let gam_sid = xns.register_name(api::SERVER_NAME_GAM, None).expect("can't register server");
+    log::info!("gam: name registered");
     CB_TO_MAIN_CONN.store(xous::connect(gam_sid).unwrap(), Ordering::Relaxed);
+    log::info!("gam: self-connected");
 
+    // ESP32-S31: lazy ticktimer connection.  A blocking Connect before
+    // PID2's late-running main thread creates `ticktimer-server` parks
+    // this service in a retry-yield spin that starves PID2 out of the
+    // scheduler (deadlock - gam never renders).  Try-connect on first
+    // use; until the server exists, elapsed time is a local monotonic
+    // counter so the redraw rate-limiter still passes.
+    #[cfg(feature = "esp32s31")]
+    let mut tt: Option<xous::CID> = None;
+    #[cfg(feature = "esp32s31")]
+    let mut tt_fake_ms: u64 = 0;
+    #[cfg(feature = "esp32s31")]
+    macro_rules! tt_elapsed { () => {{
+        if tt.is_none() {
+            tt = xous::try_connect(xous::SID::from_bytes(b"ticktimer-server").unwrap()).ok();
+        }
+        match tt {
+            Some(conn) => xous::send_message(
+                conn,
+                xous::Message::new_blocking_scalar(
+                    ticktimer_server::api::Opcode::ElapsedMs as usize, 0, 0, 0, 0),
+            )
+            .map(|m| if let xous::Result::Scalar2(upper, lower) = m {
+                upper as u64 | ((lower as u64) << 32)
+            } else { 0 })
+            .unwrap_or(0),
+            None => {
+                tt_fake_ms += (gam::RATE_LIMIT_MS + 1) as u64;
+                tt_fake_ms
+            }
+        }
+    }}}
+    #[cfg(not(feature = "esp32s31"))]
     let ticktimer = ticktimer_server::Ticktimer::new().expect("Couldn't connect to Ticktimer");
+    #[cfg(not(feature = "esp32s31"))]
+    macro_rules! tt_elapsed { () => { ticktimer.elapsed_ms() } }
+    log::info!("gam: ticktimer up");
 
     let gfx = graphics_server::Gfx::new(&xns).expect("can't connect to GFX");
+    log::info!("gam: gfx conn={}", gfx.conn());
+    log::info!("gam: gfx connected");
     let trng = trng::Trng::new(&xns).expect("can't connect to TRNG");
+    log::info!("gam: trng connected");
 
     let mut context_mgr = ContextManager::new(&xns);
+    log::info!("gam: context manager up");
 
     // a map of canvases accessable by Gid
     let mut canvases: HashMap<Gid, Canvas> = HashMap::new();
 
+    log::info!("gam: about to get screen size");
     let screensize = gfx.screen_size().expect("Couldn't get screen size");
+    log::info!("gam: screen size {:?}", screensize);
     // the status canvas is special -- there can only be one, and it is ultimately trusted
     #[cfg(feature = "bao1x")]
     let glyph_height_hint = gfx.glyph_height_hint(GlyphStyle::Tall).expect("couldn't get glyph height");
     #[cfg(not(feature = "bao1x"))]
+    log::info!("gam: about to get glyph height");
     let glyph_height_hint = gfx.glyph_height_hint(GlyphStyle::Cjk).expect("couldn't get glyph height");
+    log::info!("gam: glyph height {}", glyph_height_hint);
     let status_canvas = Canvas::new(
         Rectangle::new_coords(
             0,
@@ -90,6 +143,7 @@ fn wrapped_main() -> ! {
     let status_cliprect = status_canvas.clip_rect();
     status_canvas.set_onscreen(true);
     status_canvas.set_drawable(true);
+    #[allow(unused_variables)]
     let status_gid = status_canvas.gid().gid();
     canvases.insert(status_canvas.gid(), status_canvas);
     recompute_canvases(&canvases);
@@ -101,29 +155,37 @@ fn wrapped_main() -> ! {
     // we introduce a race condition where we hope that the GAM is the first thing to talk to the status
     // bar, and the first message is its GID to render on. generally should be OK, because during boot,
     // all processes are trusted...
-    let status_conn = xns
-        .request_connection_blocking("_Status bar GID receiver_")
-        .expect("couldn't connect to status bar GID receiver");
-    xous::send_message(
-        status_conn,
-        xous::Message::new_scalar(
-            0, // message type doesn't matter because there is only one message it should ever receive
-            status_gid[0] as usize,
-            status_gid[1] as usize,
-            status_gid[2] as usize,
-            status_gid[3] as usize,
-        ),
-    )
-    .expect("couldn't set status GID");
+    // The standalone status service (com/net/pddb/root-keys dependency
+    // tree) is not part of the esp32s31 image; without it this blocking
+    // connect hangs GAM startup forever and no UI ever renders.
+    #[cfg(not(feature = "esp32s31"))]
+    {
+        let status_conn = xns
+            .request_connection_blocking("_Status bar GID receiver_")
+            .expect("couldn't connect to status bar GID receiver");
+        xous::send_message(
+            status_conn,
+            xous::Message::new_scalar(
+                0, // message type doesn't matter because there is only one message it should ever receive
+                status_gid[0] as usize,
+                status_gid[1] as usize,
+                status_gid[2] as usize,
+                status_gid[3] as usize,
+            ),
+        )
+        .expect("couldn't set status GID");
+    }
+    #[cfg(feature = "esp32s31")]
+    log::info!("gam: no status service in image, skipping status GID handoff");
 
     // a random number we can use to identify ourselves between API calls
     let gam_token =
         [trng.get_u32().unwrap(), trng.get_u32().unwrap(), trng.get_u32().unwrap(), trng.get_u32().unwrap()];
 
     let mut powerdown_requested = false;
-    let mut last_time: u64 = ticktimer.elapsed_ms();
+    let mut last_time: u64 = tt_elapsed!();
     let mut did_test = false; // allow one go at the test pattern
-    log::trace!("entering main loop");
+    log::info!("gam: entering main loop");
 
     #[cfg(not(target_os = "xous"))]
     {
@@ -138,7 +200,15 @@ fn wrapped_main() -> ! {
     loop {
         let mut msg = xous::receive_message(gam_sid).unwrap();
         let op = FromPrimitive::from_usize(msg.body.id());
-        log::debug!("{:?}", op);
+        log::trace!("gam: op {:?}", op);
+        if PENDING_FOCUS_SWITCH.swap(false, Ordering::SeqCst) {
+            log::info!("gam: activating initial focus app");
+            if let Some(new_app_token) = context_mgr.find_app_token_by_name(INITIAL_APP_FOCUS) {
+                if let Err(e) = context_mgr.activate(&gfx, &mut canvases, new_app_token, false) {
+                    log::warn!("gam: initial focus activation failed: {:?}", e);
+                }
+            }
+        }
         match op {
             Some(Opcode::ClearCanvas) => {
                 msg_scalar_unpack!(msg, g0, g1, g2, g3, {
@@ -201,8 +271,16 @@ fn wrapped_main() -> ! {
                     if powerdown_requested {
                         continue; // don't allow any redraws if a powerdown is requested
                     }
-                    let elapsed_time = ticktimer.elapsed_ms();
-                    if elapsed_time - last_time > gam::RATE_LIMIT_MS as u64 {
+                    let elapsed_time = tt_elapsed!();
+                    // 12.55: on esp32s31 the ticktimer timebase is unreliable,
+                    // so the rate limiter suppresses composites (boot stays
+                    // white, keystrokes only echo at Enter). Flush every
+                    // Redraw on this port; correctness over redraw rate.
+                    #[cfg(feature = "esp32s31")]
+                    let rate_ok = true;
+                    #[cfg(not(feature = "esp32s31"))]
+                    let rate_ok = elapsed_time - last_time > gam::RATE_LIMIT_MS as u64;
+                    if rate_ok {
                         // rate limit updates, no point in going faster than the eye can see
                         last_time = elapsed_time;
 
@@ -559,30 +637,25 @@ fn wrapped_main() -> ! {
                 // note that we are currently assigning all Ux registrations a trust level consistent with a
                 // boot context (ultimately trusted) this needs to be modified later on once
                 // we allow post-boot apps to be created
+                log::info!("gam: RegisterUx for {}", registration.app_name.as_str());
                 let token = context_mgr.register(&gfx, &trng, &status_cliprect, &mut canvases, registration);
+                log::info!("gam: context registered");
 
                 // compute what canvases are drawable
                 // this _replaces_ the original canvas structure, to avoid complications of tracking mutable
                 // references through compound data structures this is broken into two steps because of https://github.com/rust-lang/rust/issues/71126
+                log::info!("gam: recomputing canvases");
                 recompute_canvases(&canvases);
-
+                log::info!("gam: replying ux token");
                 buffer.replace(Return::UxToken(token)).unwrap();
+                log::info!("gam: reply sent");
 
-                // fire off a thread that deals with activating the initial boot context. You need this
-                // because this call has to complete before the context can respond to activation events.
+                // Defer activation of the initial boot context to the main
+                // loop (see PENDING_FOCUS_SWITCH): the RegisterUx reply must
+                // go out first, and the upstream thread-spawn trampoline
+                // deadlocks on this port.
                 if token.is_some() & init_focus_found {
-                    std::thread::spawn({
-                        let gam_token = gam_token.clone();
-                        let conn = CB_TO_MAIN_CONN.load(Ordering::SeqCst);
-                        move || {
-                            let switchapp =
-                                SwitchToApp { token: gam_token, app_name: String::from(INITIAL_APP_FOCUS) };
-                            let buf = Buffer::into_buf(switchapp).or(Err(xous::Error::InternalError))?;
-                            buf.send(conn, Opcode::SwitchToApp.to_u32().unwrap())
-                                .or(Err(xous::Error::InternalError))
-                                .map(|_| ())
-                        }
-                    });
+                    PENDING_FOCUS_SWITCH.store(true, Ordering::SeqCst);
                 }
             }
             Some(Opcode::SetAudioOpcode) => {

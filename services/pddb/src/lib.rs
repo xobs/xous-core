@@ -852,7 +852,7 @@ impl Pddb {
             self.trng.get_u32().unwrap(),
             self.trng.get_u32().unwrap(),
         ];
-        #[cfg(any(feature = "gen2", feature = "doc-deps"))]
+        #[cfg(any(feature = "gen2", feature = "doc-deps", not(any(feature = "gen1"))))]
         let token = xous::create_server_id().unwrap().to_array();
         let request = PddbDictRequest {
             basis_specified: basis_name.is_some(),
@@ -968,7 +968,7 @@ impl Pddb {
             self.trng.get_u32().unwrap(),
             self.trng.get_u32().unwrap(),
         ];
-        #[cfg(any(feature = "gen2", feature = "doc-deps"))]
+        #[cfg(any(feature = "gen2", feature = "doc-deps", not(any(feature = "gen1"))))]
         let token = xous::create_server_id().unwrap().to_array();
         let request = PddbDictRequest {
             basis_specified: basis_name.is_some(),

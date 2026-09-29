@@ -33,3 +33,12 @@ pub mod bao1x;
 pub use bao1x::debug;
 #[cfg(any(feature = "bao1x"))]
 pub use bao1x::implementation;
+
+#[cfg(any(feature = "esp32s31"))]
+#[macro_use]
+pub mod esp32s31;
+
+#[cfg(any(feature = "esp32s31"))]
+pub use esp32s31::debug;
+#[cfg(any(feature = "esp32s31"))]
+pub use esp32s31::implementation;

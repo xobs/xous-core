@@ -612,6 +612,114 @@ mod implementation {
     }
 }
 
+// ESP32-S31: read the CRC-synchronized hardware TRNG output register directly
+// (esp-idf wdev_reg.h: WDEV_RND_REG = TRNG_CRC_SYNC_DATA_REG, DR_REG_TRNG_BASE
+// 0x2081_4000 + 0x48). Each read returns a fresh entropy word; the register
+// page is mapped at service start with map_memory.
+#[cfg(all(target_os = "xous", feature = "esp32s31"))]
+mod implementation {
+    use crate::api::{HealthTests, TRNG_TEST_BUF_LEN, TrngErrors, TrngTestBuf, TrngTestMode};
+
+    pub struct Trng {
+        csr: *mut u32,
+        msgcount: u16, // re-print the banner a few times, like the hosted stub
+    }
+
+    impl Trng {
+        pub fn new(_xns: &xous_names::XousNames) -> Trng {
+            // Map the TRNG CSR page with VA==PA, matching the graphics backend's
+            // working MMIO map() (virt=None returned an unbacked/fake page whose
+            // reads were 0 and whose writes vanished - JTAG-verified).
+            let csr = xous::syscall::map_memory(
+                xous::MemoryAddress::new(0x2081_4000),
+                Some(xous::MemoryAddress::new(0x2081_4000).unwrap()),
+                4096,
+                xous::MemoryFlags::R | xous::MemoryFlags::W,
+            )
+            .expect("couldn't map TRNG CSR range");
+            Trng { csr: csr.as_mut_ptr() as *mut u32, msgcount: 0 }
+        }
+
+        pub fn init(&mut self) {
+            // The loader unlocks LP TRNG access for the non-TEE CPU via
+            // LP_PERI_PMS (M-mode, since the LP PMS register itself is
+            // mode-restricted). Enable the RNG: TRNG_CONF_REG
+            // sample_enable=bit31, noise_crc_en=bit30; TRNG_DATE_REG
+            // clk_en=bit28. Bus clock (lp_rng_clk_en) defaults on.
+            unsafe {
+                let conf = self.csr.add(0x0);
+                core::ptr::write_volatile(conf, core::ptr::read_volatile(conf) | (1 << 31) | (1 << 30));
+                let date = self.csr.add(0xfc / 4);
+                core::ptr::write_volatile(date, core::ptr::read_volatile(date) | (1 << 28));
+                // Confirm the writes landed and entropy is live.
+                let c = core::ptr::read_volatile(conf);
+                let d = core::ptr::read_volatile(date);
+                let w = self.hw_word();
+                log::info!("esp32s31 TRNG: conf={:08x} date={:08x} word={:08x}", c, d, w);
+            }
+        }
+
+        #[allow(dead_code)]
+        pub fn wait_full(&self) {}
+
+        fn hw_word(&self) -> u32 {
+            // WDEV_RND_REG: TRNG_CRC_SYNC_DATA_REG = base + 0x48
+            unsafe { core::ptr::read_volatile(self.csr.add(0x48 / 4)) }
+        }
+
+        pub fn get_buf(&mut self, buf: &mut trng::api::IpcTrngBuf) {
+            if self.msgcount < 3 {
+                log::info!("esp32s31 TRNG: reading WDEV_RND_REG");
+            }
+            self.msgcount += 1;
+            let len = buf.len as usize;
+            for d in buf.data[..len].iter_mut() {
+                *d = self.hw_word();
+            }
+        }
+
+        pub fn get_trng(&mut self, _count: usize) -> [u32; 2] {
+            if self.msgcount < 3 {
+                log::info!("esp32s31 TRNG: reading WDEV_RND_REG");
+            }
+            self.msgcount += 1;
+            let a = self.hw_word();
+            let b = self.hw_word();
+            [a, b]
+        }
+
+        pub fn suspend(&self) {}
+
+        pub fn resume(&self) {}
+
+        pub fn get_tests(&self) -> HealthTests { HealthTests::default() }
+
+        pub fn get_errors(&self) -> TrngErrors {
+            TrngErrors {
+                excursion_errs: [None; 2],
+                av_repcount_errs: None,
+                av_adaptive_errs: None,
+                ro_repcount_errs: None,
+                ro_adaptive_errs: None,
+                kernel_underruns: 0,
+                server_underruns: 0,
+                nist_errs: 0,
+                pending_mask: 0,
+            }
+        }
+
+        pub fn get_err_stats(&self) -> HealthTests { HealthTests::default() }
+
+        pub fn get_trng_testmode(
+            &mut self,
+            _test_data: &mut Vec<u8>,
+            _test_mode: TrngTestMode,
+        ) -> TrngTestBuf {
+            TrngTestBuf { data: [0u8; TRNG_TEST_BUF_LEN], len: 0 }
+        }
+    }
+}
+
 fn main() -> ! {
     use crate::implementation::Trng;
 

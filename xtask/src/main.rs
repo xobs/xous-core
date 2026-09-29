@@ -556,8 +556,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Retain early loader diagnostics. S31 uses its krn_l0 UART alias;
             // the legacy 0xffcf0000 mapping is compiled out for this target.
             builder.add_loader_feature("early-printk");
-            // Build the kernel and loader first. Shared services and drivers
-            // join this image in their respective commits.
+            // Core platform services. USB, graphics, and networking join in
+            // their respective commits.
+            for service in base_pkgs
+                .iter()
+                .chain(["spinor", "llio", "trng"].iter())
+                .map(|s| s.to_string())
+                .chain(get_cratespecs())
+            {
+                builder.add_service(&service, LoaderRegion::Flash);
+            }
             build_esp32s31_boot0 = true;
         }
         Some("esp32s31-flash") => {

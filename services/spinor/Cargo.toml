@@ -36,6 +36,7 @@ precursor = ["utralib/precursor"]
 vexii-test = []
 hosted = ["utralib/hosted"]
 renode = ["utralib/renode"]
+esp32s31 = ["utralib/esp32s31"]
 extra_flush = []
 default = []
 

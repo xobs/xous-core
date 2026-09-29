@@ -38,6 +38,7 @@ loader = { path = "../../loader", default-features = false }
 precursor = ["utralib/precursor"]
 hosted = ["utralib/hosted"]
 renode = ["utralib/renode"]
+esp32s31 = ["utralib/esp32s31"]
 swap = ["loader/swap", "loader/resume"]
 sus_reboot = [
 ] # when selected, suspend triggers an immediate reboot instead of suspend. For testing only.

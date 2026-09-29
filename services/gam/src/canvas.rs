@@ -52,6 +52,8 @@ pub struct Canvas {
 }
 
 #[allow(dead_code)]
+static CANVAS_GID_COUNTER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+
 impl Canvas {
     pub fn new(
         clip_rect: Rectangle,
@@ -67,6 +69,12 @@ impl Canvas {
         let g: u64 = trng.get_u64()?;
         gid[2] = g as u32;
         gid[3] = (g >> 32) as u32;
+        // 12.55: the S31 TRNG (WDEV_RND_REG) returns 0, so every canvas GID
+        // was [0,0,0,0] and the canvases map collapsed to a single entry - all
+        // draws resolved to one canvas (the mutual-erasure display bugs). Mix
+        // in a unique counter so GIDs are always distinct regardless of the
+        // entropy source.
+        gid[0] = gid[0].wrapping_add(CANVAS_GID_COUNTER.fetch_add(1, core::sync::atomic::Ordering::Relaxed));
 
         Ok(if pan_offset.is_some() {
             Canvas {

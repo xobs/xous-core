@@ -25,10 +25,13 @@ impl MenuLayout {
         trng: &trng::Trng,
         canvases: &mut HashMap<Gid, Canvas>,
     ) -> Result<MenuLayout, xous::Error> {
+        log::info!("menulayout: init start");
         let screensize = gfx.screen_size().expect("Couldn't get screen size");
+        log::info!("menulayout: screen_size ok");
         // get the height of various text regions to compute the layout
         let height: isize =
             gfx.glyph_height_hint(gam::SYSTEM_STYLE).expect("couldn't get glyph height") as isize;
+        log::info!("menulayout: glyph hint ok");
 
         const MENU_Y_PAD: isize = 100;
         const MENU_X_PAD: isize = 35;
@@ -41,6 +44,7 @@ impl MenuLayout {
             crate::api::CanvasType::Menu,
         )
         .expect("couldn't create menu canvas");
+        log::info!("menulayout: menu canvas ok");
         let gid = menu_canvas.gid();
         canvases.insert(menu_canvas.gid(), menu_canvas);
 

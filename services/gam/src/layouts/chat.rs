@@ -33,12 +33,15 @@ impl ChatLayout {
         status_cliprect: &Rectangle,
         canvases: &mut HashMap<Gid, Canvas>,
     ) -> Result<ChatLayout, xous::Error> {
+        log::info!("chatlayout: init start");
         let screensize = gfx.screen_size().expect("Couldn't get screen size");
+        log::info!("chatlayout: screen_size ok");
         // get the height of various text regions to compute the layout
         let small_height: isize =
             gfx.glyph_height_hint(GlyphStyle::Small).expect("couldn't get glyph height") as isize;
         let regular_height: isize =
             gfx.glyph_height_hint(gam::SYSTEM_STYLE).expect("couldn't get glyph height") as isize;
+        log::info!("chatlayout: glyph hints done");
         let margin = 4;
 
         // allocate canvases in structures, and record their GID for future reference
@@ -51,6 +54,7 @@ impl ChatLayout {
             crate::api::CanvasType::ChatPreditive,
         )
         .expect("couldn't create predictive text canvas");
+        log::info!("chatlayout: predictive canvas ok");
         let pred_gid = predictive_canvas.gid();
         let predictive_cr = predictive_canvas.clip_rect();
         canvases.insert(predictive_canvas.gid(), predictive_canvas);
@@ -64,6 +68,7 @@ impl ChatLayout {
             crate::api::CanvasType::ChatInput,
         )
         .expect("couldn't create input text canvas");
+        log::info!("chatlayout: input canvas ok");
         let input_gid = input_canvas.gid();
         let input_cr = input_canvas.clip_rect();
         canvases.insert(input_canvas.gid(), input_canvas);
@@ -78,6 +83,7 @@ impl ChatLayout {
             crate::api::CanvasType::ChatContent,
         )
         .expect("couldn't create content canvas");
+        log::info!("chatlayout: content canvas ok");
         let content_gid = content_canvas.gid();
         canvases.insert(content_canvas.gid(), content_canvas);
 

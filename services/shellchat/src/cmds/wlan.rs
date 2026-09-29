@@ -1,4 +1,5 @@
 use core::fmt::Write;
+#[cfg(not(feature = "esp32s31"))]
 use std::io::Write as PddbWrite;
 
 use String;
@@ -91,6 +92,7 @@ impl<'a> ShellCmdApi<'a> for Wlan {
                         Err(_) => write!(ret, "Error: passphrase too long for WF200").unwrap(),
                     };
                 }
+                #[cfg(not(feature = "esp32s31"))]
                 "save" => {
                     let pddb = pddb::Pddb::new();
                     if let Some(ssid) = &self.current_ssid {
@@ -142,6 +144,7 @@ impl<'a> ShellCmdApi<'a> for Wlan {
                         write!(ret, "No SSID currently set").unwrap();
                     }
                 }
+                #[cfg(not(feature = "esp32s31"))]
                 "known" => {
                     let pddb = pddb::Pddb::new();
                     match pddb.list_keys(net::AP_DICT_NAME, None) {
@@ -159,6 +162,11 @@ impl<'a> ShellCmdApi<'a> for Wlan {
                 "join" => {
                     let _ = match env.com.wlan_join() {
                         Ok(_) => {
+                            #[cfg(feature = "esp32s31")]
+                            env.netmgr.connection_manager_run().unwrap();
+                            #[cfg(feature = "esp32s31")]
+                            write!(ret, "wlan join.\nConnection manager resumed.").unwrap();
+                            #[cfg(not(feature = "esp32s31"))]
                             write!(ret, "wlan join.\nConnection manager still paused, use `save` to resume connection manager.").unwrap();
                         }
                         Err(e) => write!(ret, "Error: {:?}", e).unwrap(),

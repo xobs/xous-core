@@ -4,7 +4,7 @@ pub(crate) use rkyv_enum::*;
 // NOTE: the use of ComState "verbs" as commands is not meant as a 1:1 mapping of commands
 // It's just a convenient abuse of already-defined constants. However, it's intended that
 // the COM server on the SoC side abstracts much of the EC bus complexity away.
-pub(crate) const SERVER_NAME_COM: &str = "_COM manager_";
+pub const SERVER_NAME_COM: &str = "_COM manager_";
 pub use com_rs::serdes::Ipv4Conf;
 #[allow(dead_code)]
 pub const WF200_PASS_MAX_LEN: usize = 64;
@@ -63,7 +63,7 @@ impl Default for SsidRecord {
     fn default() -> Self { SsidRecord { name: String::new(), rssi: 0 } }
 }
 #[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
-pub(crate) struct SsidReturn {
+pub struct SsidReturn {
     pub list: [SsidRecord; 8],
 }
 impl Default for SsidReturn {
@@ -138,7 +138,7 @@ pub struct WlanDebug {
 
 #[derive(Debug, num_derive::FromPrimitive, num_derive::ToPrimitive)]
 #[repr(C)]
-pub(crate) enum Opcode {
+pub enum Opcode {
     /// A ping back, used to determine when the COM has finished initializing
     Ping = 0,
 

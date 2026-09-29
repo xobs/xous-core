@@ -8,6 +8,11 @@ pub const SPINOR_ERASE_SIZE: u32 = 0x1000; // this is the smallest sector size.
 #[allow(dead_code)]
 pub const SPINOR_BULK_ERASE_SIZE: u32 = 0x1_0000; // this is the bulk erase size.
 
+#[cfg(feature = "esp32s31")]
+pub const TELEGRAM_KV_LOC: u32 = 0x00f0_0000;
+#[cfg(feature = "esp32s31")]
+pub const TELEGRAM_KV_LEN: u32 = 0x0010_0000;
+
 #[derive(num_derive::FromPrimitive, num_derive::ToPrimitive, Debug)]
 pub(crate) enum Opcode {
     /// writes are split into multiple transactions. Must acquire exclusive rights before initiation
@@ -87,6 +92,8 @@ pub(crate) struct BulkErase {
     Copy,
     num_derive::FromPrimitive,
     num_derive::ToPrimitive,
+    PartialEq,
+    Eq,
 )]
 pub enum SpinorError {
     NoError,

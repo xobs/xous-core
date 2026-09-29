@@ -27,5 +27,6 @@ utralib = { version = "0.1.27", optional = true, default-features = false }
 precursor = ["utralib/precursor"]
 hosted = ["utralib/hosted"]
 renode = ["utralib/renode"]
+esp32s31 = ["utralib/esp32s31"]
 debugprint = []
 default = []                      # "debugprint"

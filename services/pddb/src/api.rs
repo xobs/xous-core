@@ -46,9 +46,20 @@ pub(crate) const PDDB_VERSION: u32 = 0x00_00_02_01;
 #[allow(dead_code)]
 #[cfg(all(
     not(any(feature = "pddbtest", feature = "autobasis", feature = "ci", feature = "smalldb")),
-    not(feature = "gen2")
+    not(feature = "gen2"),
+    feature = "gen1"
 ))]
 pub(crate) const PDDB_A_LEN: usize = precursor_hal::board::PDDB_LEN as usize;
+// Client-only builds (e.g. shellchat linking the pddb API without the gen1
+// service stack) have no board HAL; use the same 4 MiB default as the test
+// configurations.
+#[allow(dead_code)]
+#[cfg(all(
+    not(any(feature = "pddbtest", feature = "autobasis", feature = "ci", feature = "smalldb")),
+    not(feature = "gen2"),
+    not(feature = "gen1")
+))]
+pub const PDDB_A_LEN: usize = 4 * 1024 * 1024;
 #[allow(dead_code)]
 #[cfg(all(
     any(feature = "pddbtest", feature = "autobasis", feature = "ci", feature = "smalldb"),
@@ -57,6 +68,9 @@ pub(crate) const PDDB_A_LEN: usize = precursor_hal::board::PDDB_LEN as usize;
 pub const PDDB_A_LEN: usize = 4 * 1024 * 1024;
 #[cfg(feature = "gen1")]
 pub const PDDB_A_LOC: u32 = precursor_hal::board::PDDB_LOC as u32;
+// Client-only fallback: location is only consumed by the PDDB service itself.
+#[cfg(not(feature = "gen1"))]
+pub const PDDB_A_LOC: u32 = 0x01D8_0000;
 
 /// range for the starting point of a journal number, picked from a random seed
 /// the goal is to reduce info leakage about the age of structures relative to each other

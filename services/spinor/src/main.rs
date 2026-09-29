@@ -735,7 +735,7 @@ mod implementation {
     }
 }
 
-// a stub to try to avoid breaking hosted mode for as long as possible.
+// Hosted-mode flash stub.
 #[cfg(not(target_os = "xous"))]
 mod implementation {
     use crate::api::*;
@@ -756,6 +756,133 @@ mod implementation {
 
         pub(crate) fn bulk_erase(&mut self, _be: &mut BulkErase) -> SpinorError {
             SpinorError::ImplementationError
+        }
+    }
+}
+
+#[cfg(all(target_os = "xous", feature = "esp32s31"))]
+mod implementation {
+    use crate::api::*;
+
+    const FLASH_SIZE: u32 = 16 * 1024 * 1024;
+
+    pub struct Spinor {}
+
+    impl Spinor {
+        pub fn new(_conn: xous::CID) -> Spinor { Spinor {} }
+
+        fn call(op: usize, offset: u32, length: usize, payload: *mut u8) -> i32 {
+            match xous::rsyscall(xous::SysCall::PlatformSpecific(
+                0xC0DE_0003,
+                op,
+                offset as usize,
+                length,
+                payload as usize,
+                0,
+                0,
+            )) {
+                Ok(xous::Result::Scalar1(status)) => status as i32,
+                _ => -1,
+            }
+        }
+
+        pub fn init(&mut self) {
+            let result = Self::call(0, 0, 0, core::ptr::null_mut());
+            if result != 0 {
+                log::error!("spinor: M-mode flash initialization failed {}", result);
+            }
+        }
+
+        pub fn suspend(&self) {}
+        pub fn resume(&self) {}
+
+        fn read(&self, mut offset: u32, mut output: &mut [u8]) -> i32 {
+            while !output.is_empty() {
+                let chunk = (0x100 - (offset as usize & 0xff)).min(output.len());
+                let (head, tail) = output.split_at_mut(chunk);
+                let rc = Self::call(4, offset, chunk, head.as_mut_ptr());
+                if rc != 0 {
+                    return rc;
+                }
+                offset += chunk as u32;
+                output = tail;
+            }
+            0
+        }
+
+        fn write(&self, mut offset: u32, mut input: &[u8]) -> i32 {
+            while !input.is_empty() {
+                let chunk = (0x100 - (offset as usize & 0xff)).min(input.len());
+                let (head, tail) = input.split_at(chunk);
+                let rc = Self::call(3, offset, chunk, head.as_ptr() as *mut u8);
+                if rc != 0 {
+                    return rc;
+                }
+                offset += chunk as u32;
+                input = tail;
+            }
+            0
+        }
+
+        fn erase_sector(&self, offset: u32) -> SpinorError {
+            if Self::call(1, offset, 0x1000, core::ptr::null_mut()) == 0 {
+                SpinorError::NoError
+            } else {
+                SpinorError::EraseFailed
+            }
+        }
+
+        pub(crate) fn write_region(&mut self, wr: &mut WriteRegion) -> SpinorError {
+            if wr.len as usize > wr.data.len() || wr.len == 0 {
+                return SpinorError::InvalidRequest;
+            }
+            let Some(end) = wr.start.checked_add(wr.len) else {
+                return SpinorError::InvalidRequest;
+            };
+            if end > FLASH_SIZE || (wr.start & !0xfff) != ((end - 1) & !0xfff) {
+                return SpinorError::InvalidRequest;
+            }
+            if !wr.clean_patch {
+                let result = self.erase_sector(wr.start & !0xfff);
+                if result != SpinorError::NoError {
+                    return result;
+                }
+            }
+            let aligned_start = wr.start & !3;
+            let aligned_end = (end + 3) & !3;
+            let aligned_len = (aligned_end - aligned_start) as usize;
+            let mut staged = [0u8; 4096];
+            if self.read(aligned_start, &mut staged[..aligned_len]) != 0 {
+                return SpinorError::WriteFailed;
+            }
+            let source_start = (wr.start - aligned_start) as usize;
+            staged[source_start..source_start + wr.len as usize]
+                .copy_from_slice(&wr.data[..wr.len as usize]);
+            if self.write(aligned_start, &staged[..aligned_len]) != 0 {
+                return SpinorError::WriteFailed;
+            }
+            let mut verify = [0u8; 4096];
+            if self.read(aligned_start, &mut verify[..aligned_len]) != 0
+                || verify[source_start..source_start + wr.len as usize] != wr.data[..wr.len as usize]
+            {
+                return SpinorError::VerifyFailed;
+            }
+            SpinorError::NoError
+        }
+
+        pub(crate) fn bulk_erase(&mut self, be: &mut BulkErase) -> SpinorError {
+            if (be.start & 0xffff) != 0 || (be.len & 0xffff) != 0 {
+                return SpinorError::AlignmentError;
+            }
+            if be.start.checked_add(be.len).is_none_or(|end| end > FLASH_SIZE) {
+                return SpinorError::InvalidRequest;
+            }
+            for address in (be.start..be.start + be.len).step_by(0x1_0000) {
+                if Self::call(2, address, 0x1_0000, core::ptr::null_mut()) != 0 {
+                    return SpinorError::EraseFailed;
+                }
+            }
+            SpinorError::NoError
         }
     }
 }
@@ -846,6 +973,8 @@ fn main() -> ! {
     let spinor_sid = xns.register_name(api::SERVER_NAME_SPINOR, Some(5)).expect("can't register server");
     #[cfg(not(target_os = "xous"))]
     let spinor_sid = xns.register_name(api::SERVER_NAME_SPINOR, None).expect("can't register server"); // hosted mode we don't care about security of the spinor server
+    #[cfg(all(feature = "esp32s31", target_os = "xous"))]
+    let spinor_sid = xns.register_name(api::SERVER_NAME_SPINOR, None).expect("can't register server"); // M0: stub impl; tighten once the MSPI driver lands
     log::trace!("registered with NS -- {:?}", spinor_sid);
 
     let handler_conn =
@@ -916,6 +1045,7 @@ fn main() -> ! {
                 }
             }),
             Some(Opcode::AcquireExclusive) => msg_blocking_scalar_unpack!(msg, id0, id1, id2, id3, {
+                #[cfg(not(feature = "esp32s31"))]
                 if soc_token.is_none() {
                     // reject any ops until a soc token is registered
                     xous::return_scalar(msg.sender, 0).unwrap();
@@ -971,9 +1101,19 @@ fn main() -> ! {
                         }
                     }
                 } else {
-                    // the soc token MUST be initialized early on, if not, something bad has happened.
-                    wr.result = Some(SpinorError::AccessDenied);
-                    authorized = false;
+                    #[cfg(feature = "esp32s31")]
+                    if wr.start < TELEGRAM_KV_LOC
+                        || wr.start.checked_add(wr.len).is_none_or(|end| end > TELEGRAM_KV_LOC + TELEGRAM_KV_LEN)
+                    {
+                        wr.result = Some(SpinorError::AccessDenied);
+                        authorized = false;
+                    }
+                    #[cfg(not(feature = "esp32s31"))]
+                    {
+                        // the soc token MUST be initialized early on, if not, something bad has happened.
+                        wr.result = Some(SpinorError::AccessDenied);
+                        authorized = false;
+                    }
                 }
                 if authorized {
                     match client_id {
@@ -997,11 +1137,13 @@ fn main() -> ! {
                 let mut wr = buffer.to_original::<BulkErase, _>().unwrap();
                 // bounds check to within the PDDB region for bulk erases. Please use standard patching for
                 // other regions.
-                let authorized = if (wr.start >= PDDB_LOC) && ((wr.start + wr.len) <= (PDDB_LOC + PDDB_LEN)) {
-                    true
-                } else {
-                    false
-                };
+                let in_pddb = (wr.start >= PDDB_LOC) && ((wr.start + wr.len) <= (PDDB_LOC + PDDB_LEN));
+                #[cfg(feature = "esp32s31")]
+                let in_telegram = wr.start >= TELEGRAM_KV_LOC
+                    && wr.start.checked_add(wr.len).is_some_and(|end| end <= TELEGRAM_KV_LOC + TELEGRAM_KV_LEN);
+                #[cfg(not(feature = "esp32s31"))]
+                let in_telegram = false;
+                let authorized = in_pddb || in_telegram;
                 if authorized {
                     match client_id {
                         Some(id) => {

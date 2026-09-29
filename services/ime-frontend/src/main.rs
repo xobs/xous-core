@@ -727,7 +727,12 @@ impl InputTracker {
             }
 
             let debug_canvas = false;
-            if valid_predictions == 0 {
+            // 12.55: only draw the "Ready for input..." greeting when the input
+            // is actually empty. Drawing it while the user has typed text made
+            // its clear_area wipe the just-drawn input text before the paint
+            // (observed: characters only appeared at Enter). The greeting is
+            // meaningless once there is input, so gate it on an empty line.
+            if valid_predictions == 0 && self.characters == 0 {
                 let mut empty_tv =
                     TextView::new(pc, TextBounds::BoundingBox(Rectangle::new(Point::new(0, 1), pc_bounds)));
                 empty_tv.draw_border = false;
@@ -739,6 +744,11 @@ impl InputTracker {
                     info!("pc canvas {:?}", pc)
                 }
                 self.gam.post_textview(&mut empty_tv).expect("can't draw prediction TextView");
+            } else if valid_predictions == 0 {
+                // Input present but no predictions: clear the prediction area so
+                // a stale greeting/prediction doesn't linger - but do NOT clear
+                // when the input canvas was just drawn, since that clear is what
+                // wiped the input. Leaving it blank is the safe choice here.
             } else if update_predictor || force_redraw {
                 // alright, first, let's clear the area
                 self.gam.draw_rectangle(pc, pc_clip).expect("couldn't clear predictor area");
@@ -810,14 +820,21 @@ fn main() -> ! {
     // only one public connection allowed: GAM
     let imef_sid =
         xns.register_name(ime_plugin_api::SERVER_NAME_IME_FRONT, Some(1)).expect("can't register server");
+    log::info!("imef: registered with NS");
     log::trace!("registered with NS -- {:?}", imef_sid);
 
     let mut tracker = InputTracker::new(&xns);
 
     let mut listener: Option<CID> = None;
 
-    // create the emoji menu handler
+    // create the emoji menu handler.  Skipped on esp32s31: it lives in a
+    // spawned thread whose scheduling is unreliable on this port (the
+    // RegisterUx it sends to GAM intermittently never arrives, wedging
+    // GAM's main loop and the entire UI boot chain).
+    #[cfg(not(feature = "esp32s31"))]
     emoji_menu(xous::connect(imef_sid).unwrap());
+    #[cfg(feature = "esp32s31")]
+    log::info!("imef: emoji menu thread skipped on esp32s31");
 
     log::trace!("Initialized but still waiting for my canvas Gids");
     // the API token allows individual predictor back end uses to have their own history buffers
@@ -827,6 +844,7 @@ fn main() -> ! {
         log::trace!("Message: {:?}", msg);
         match FromPrimitive::from_usize(msg.body.id()) {
             Some(ImefOpcode::ConnectBackend) => {
+                log::error!("imef: ConnectBackend enter");
                 let buffer = unsafe { Buffer::from_memory_message(msg.body.memory_message().unwrap()) };
                 let descriptor = buffer.to_original::<ImefDescriptor, _>().unwrap();
 
@@ -860,8 +878,10 @@ fn main() -> ! {
                     match xns.request_connection_with_token(s.as_str()) {
                         Ok((pc, token)) => {
                             let pred = ime_plugin_api::PredictionPlugin { connection: Some(pc) };
+                            log::error!("imef: acquire start");
                             match pred.acquire(descriptor.predictor_token) {
                                 Ok(confirmation) => {
+                                    log::error!("imef: acquire ok");
                                     api_token = Some(ApiToken {
                                         api_token: confirmation,
                                         gam_token: descriptor.token,
@@ -895,6 +915,15 @@ fn main() -> ! {
                 }
             }),
             Some(ImefOpcode::ProcessKeys) => {
+                let conn = xous::try_connect(xous::SID::from_bytes(b"ticktimer-server").unwrap()).unwrap();
+                let now = match xous::send_message(
+                    conn,
+                    xous::Message::new_blocking_scalar(ticktimer_server::api::Opcode::ElapsedMs as usize, 0, 0, 0, 0),
+                ) {
+                    Ok(xous::Result::Scalar2(lo, _)) => lo,
+                    _ => 0,
+                };
+                log::error!("imef: keys arrive t={}", now);
                 if tracker.is_init() && api_token.is_some() {
                     msg_scalar_unpack!(msg, k1, k2, k3, k4, {
                         let keys = [

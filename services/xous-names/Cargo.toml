@@ -33,6 +33,7 @@ hosted-baosec = []
 precursor = ["utralib/precursor"]
 hosted = ["utralib/hosted"]
 renode = ["utralib/renode"]
+esp32s31 = ["utralib/esp32s31"]
 
 # When enabled, prints the list of servers and their connection count when trusted init doneness is queried.
 debug-xns-init = []

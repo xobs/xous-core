@@ -28,3 +28,9 @@ rkyv = { version = "0.8.8", default-features = false, features = [
 ] }
 
 utralib = { version = "0.1.27", optional = true, default-features = false }
+
+[features]
+precursor = ["utralib/precursor"]
+hosted = ["utralib/hosted"]
+renode = ["utralib/renode"]
+esp32s31 = ["utralib/esp32s31"]

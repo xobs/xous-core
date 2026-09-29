@@ -6,6 +6,11 @@ use core::ops::{Add, AddAssign};
 #[cfg(any(feature = "precursor", feature = "renode"))]
 pub use precursor::*;
 
+#[cfg(feature = "esp32s31")]
+pub mod esp32s31;
+#[cfg(feature = "esp32s31")]
+pub use esp32s31::*;
+
 #[cfg(any(
     not(target_os = "xous"),
     not(any(
@@ -13,6 +18,7 @@ pub use precursor::*;
         feature = "renode",
         feature = "atsama5d27",
         feature = "bao1x",
+        feature = "esp32s31",
         not(target_os = "xous")
     ))
 ))]
@@ -24,6 +30,7 @@ pub mod hosted;
         feature = "renode",
         feature = "atsama5d27",
         feature = "bao1x",
+        feature = "esp32s31",
         not(target_os = "xous")
     ))
 ))]

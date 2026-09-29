@@ -297,6 +297,12 @@ fn blocking_connect(
             token
         );
         let result = xous::connect_for_process(sender_pid, server_sid);
+        log::info!(
+            "names: connect_for_process pid={} sid={:?} -> cid={:?}",
+            sender_pid,
+            server_sid,
+            result
+        );
         if let Ok(xous::Result::ConnectionID(connection_id)) = result {
             log::trace!(
                 "Connected to '{}' for process {:?} with CID {} and disconnect token of {:?}",
@@ -343,8 +349,68 @@ fn respond_connect_success(mut msg: MessageEnvelope, cid: xous::CID, disc: Optio
     mem.offset = None;
 }
 
+/// Panic hook that writes straight to the kernel console (PlatformSpecific
+/// 0xC0DE0001) instead of the log crate.  The default std hook lends a
+/// message to the name server - which IS this process - and deadlocks the
+/// kernel's same-thread-switch guard, hiding the original panic.
+#[cfg(all(target_os = "xous", feature = "esp32s31"))]
+fn install_console_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let mut words = [0usize; 7];
+        for chunk in format_ns_panic(info).chunks(24) {
+            words = [0usize; 7];
+            words[0] = 0xC0DE_0001;
+            for (wi, word) in chunk.chunks(4).enumerate() {
+                let mut v = 0usize;
+                for (bi, b) in word.iter().enumerate() {
+                    v |= (*b as usize) << (bi * 8);
+                }
+                words[1 + wi] = v;
+            }
+            let _ = xous::arch::syscall(xous::SysCall::PlatformSpecific(
+                words[0], words[1], words[2], words[3], words[4], words[5], words[6],
+            ));
+        }
+    }));
+}
+
+#[cfg(all(target_os = "xous", feature = "esp32s31"))]
+fn format_ns_panic(info: &std::panic::PanicHookInfo) -> [u8; 192] {
+    let mut buf = [0u8; 192];
+    let mut cur = BufferWriter::new(&mut buf);
+    use core::fmt::Write;
+    let _ = write!(cur, "XOUS-NAMES PANIC: {}", info);
+    buf
+}
+
+#[cfg(all(target_os = "xous", feature = "esp32s31"))]
+struct BufferWriter<'a> {
+    buf: &'a mut [u8],
+    pos: usize,
+}
+#[cfg(all(target_os = "xous", feature = "esp32s31"))]
+impl<'a> BufferWriter<'a> {
+    fn new(buf: &'a mut [u8]) -> Self { BufferWriter { buf, pos: 0 } }
+}
+#[cfg(all(target_os = "xous", feature = "esp32s31"))]
+impl<'a> core::fmt::Write for BufferWriter<'a> {
+    fn write_str(&mut self, s: &str) -> Result<(), core::fmt::Error> {
+        for b in s.bytes() {
+            if self.pos < self.buf.len() {
+                self.buf[self.pos] = b;
+                self.pos += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(all(target_os = "xous", feature = "esp32s31")))]
+fn install_console_panic_hook() {}
+
 fn main() -> ! {
     use implementation::*;
+    install_console_panic_hook();
     log_server::init_wait().unwrap();
     log::set_max_level(log::LevelFilter::Info);
     info!("my PID is {}", xous::process::id());
@@ -361,8 +427,16 @@ fn main() -> ! {
     let mut name_table = CheckedHashMap::new();
 
     loop {
+        static mut N: u32 = 0;
+        unsafe {
+            N += 1;
+            if N % 16 == 0 {
+                log::info!("names hb {}", N);
+            }
+        }
+        log::info!("names: before recv");
         let mut msg = xous::receive_message(name_server).unwrap();
-        log::trace!("received message: {:?}", msg);
+        log::info!("names: received {:?}", msg.body.id());
         match FromPrimitive::from_usize(msg.body.id()) {
             Some(api::Opcode::Register) => {
                 let mem = msg.body.memory_message_mut().unwrap();

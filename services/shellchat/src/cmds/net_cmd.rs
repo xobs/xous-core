@@ -1,14 +1,19 @@
 use std::io::{Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
+#[cfg(not(feature = "esp32s31"))]
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(not(feature = "esp32s31"))]
+use std::sync::Mutex;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(feature = "esp32s31"))]
+use std::time::Instant;
 
 use String;
 use com::api::NET_MTU;
 use net::NetPingCallback;
-#[cfg(any(feature = "precursor", feature = "renode"))]
+#[cfg(any(feature = "precursor", feature = "renode", feature = "esp32s31"))]
 use net::XousServerId;
 use num_traits::*;
 #[cfg(feature = "shellperf")]
@@ -19,10 +24,7 @@ use xous_ipc::Buffer;
 #[cfg(feature = "ditherpunk")]
 use {gam::DecodePng, std::str::FromStr};
 #[cfg(feature = "websocket")]
-use {
-    tls::Tls,
-    tungstenite::{WebSocket, stream::MaybeTlsStream},
-};
+use tungstenite::WebSocket;
 
 use crate::{CommonEnv, ShellCmdApi, ShellOpcode};
 
@@ -30,10 +32,10 @@ pub struct NetCmd {
     callback_id: Option<u32>,
     callback_conn: u32,
     dns: dns::Dns,
-    #[cfg(any(feature = "precursor", feature = "renode"))]
+    #[cfg(any(feature = "precursor", feature = "renode", feature = "esp32s31"))]
     ping: Option<net::protocols::Ping>,
     #[cfg(feature = "websocket")]
-    ws: Option<WebSocket<MaybeTlsStream<TcpStream>>>,
+    ws: Option<WebSocket<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>>,
     #[cfg(feature = "shellperf")]
     perfbuf: xous::MemoryRange,
 }
@@ -52,7 +54,7 @@ impl NetCmd {
             callback_id: None,
             callback_conn: xns.request_connection_blocking(crate::SERVER_NAME_SHELLCHAT).unwrap(),
             dns: dns::Dns::new(&xns).unwrap(),
-            #[cfg(any(feature = "precursor", feature = "renode"))]
+            #[cfg(any(feature = "precursor", feature = "renode", feature = "esp32s31"))]
             ping: None,
             #[cfg(feature = "websocket")]
             ws: None,
@@ -84,6 +86,8 @@ impl<'a> ShellCmdApi<'a> for NetCmd {
         let mut ret = String::new();
         #[cfg(any(feature = "precursor", feature = "renode"))]
         let helpstring = "net [udp [rx socket] [tx dest socket]] [ping [host] [count]] [tcpget host/path]";
+        #[cfg(feature = "esp32s31")]
+        let helpstring = "net [ping host [count]] [udp] [dns host] [tcpget host/path] [server] [fountain]";
         // no ping in hosted mode -- why would you need it? we're using the host's network connection.
         #[cfg(not(target_os = "xous"))]
         let helpstring = "net [udp [port]] [count]] [tcpget host/path]";
@@ -92,6 +96,7 @@ impl<'a> ShellCmdApi<'a> for NetCmd {
 
         if let Some(sub_cmd) = tokens.next() {
             match sub_cmd {
+                #[cfg(not(feature = "esp32s31"))]
                 "unsub" => {
                     // this is just for testing the unsub call itself. It should result in the connection
                     // manager itself breaking.
@@ -181,6 +186,28 @@ impl<'a> ShellCmdApi<'a> for NetCmd {
                         write!(ret, "Usage: tcpget bunniefoo.com/bunnie/test.txt").unwrap();
                     }
                 }
+                #[cfg(feature = "esp32s31")]
+                "server" => {
+                    thread::spawn(move || {
+                        let listener = TcpListener::bind("0.0.0.0:80").unwrap();
+                        for stream in listener.incoming() {
+                            let Ok(mut stream) = stream else { continue };
+                            let mut request = [0u8; 512];
+                            let _ = stream.read(&mut request);
+                            let body = "Hello from Xous on ESP32-S31!\n";
+                            write!(
+                                stream,
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body,
+                            ).ok();
+                            stream.flush().ok();
+                        }
+                    });
+                    write!(ret, "TCP listener started on port 80").unwrap();
+                    log::info!("{}NET.SERVER,{}", BOOKEND_START, BOOKEND_END);
+                }
+                #[cfg(not(feature = "esp32s31"))]
                 "server" => {
                     // this is adapted from https://doc.rust-lang.org/book/ch20-03-graceful-shutdown-and-cleanup.html
                     thread::spawn({
@@ -214,6 +241,29 @@ impl<'a> ShellCmdApi<'a> for NetCmd {
                     write!(ret, "TCP listener started on port 80").unwrap();
                     log::info!("{}NET.SERVER,{}", BOOKEND_START, BOOKEND_END);
                 }
+                #[cfg(feature = "esp32s31")]
+                "fountain" => {
+                    let short_test = tokens.next().is_some();
+                    thread::spawn(move || {
+                        let listener = TcpListener::bind("0.0.0.0:3333").unwrap();
+                        for stream in listener.incoming() {
+                            let Ok(mut stream) = stream else { continue };
+                            let mut count = 0u32;
+                            loop {
+                                if write!(stream, "hello! {}\n", count).is_err() {
+                                    break;
+                                }
+                                count += 1;
+                                if short_test && count == 10 {
+                                    stream.flush().ok();
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                    write!(ret, "Fountain started on port 3333").ok();
+                }
+                #[cfg(not(feature = "esp32s31"))]
                 "fountain" => {
                     // anything typed after fountain will cause this to be a short test
                     let short_test = tokens.next().is_some();
@@ -493,29 +543,32 @@ impl<'a> ShellCmdApi<'a> for NetCmd {
                 #[cfg(feature = "websocket")]
                 "ws" => {
                     if self.ws.is_none() {
-                        let server = "wss://awake.noskills.club/ws";
+                        use std::convert::TryInto;
+                        let server = "wss://ws.postman-echo.com/raw";
                         let url = url::Url::parse(server).expect("Can't parse");
                         log::info!("attempting websocket connection to {}", url.as_str());
                         let host = url.host_str().expect("failed to extract host from url");
                         match TcpStream::connect((host, 443)) {
                             Ok(sock) => {
                                 log::info!("tcp connected to {host}");
-                                let xtls = Tls::new();
-                                match xtls.stream_owned(host, sock) {
-                                    Ok(tls_stream) => {
-                                        log::info!("tls configured");
+                                sock.set_read_timeout(Some(Duration::from_secs(10))).ok();
+                                sock.set_write_timeout(Some(Duration::from_secs(10))).ok();
+                                let mut roots = rustls::RootCertStore::empty();
+                                roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+                                let config = rustls::ClientConfig::builder()
+                                    .with_root_certificates(roots)
+                                    .with_no_client_auth();
+                                let server_name = host.to_owned().try_into().unwrap();
+                                match rustls::ClientConnection::new(Arc::new(config), server_name) {
+                                    Ok(conn) => {
+                                        let tls_stream = rustls::StreamOwned::new(conn, sock);
                                         match tungstenite::client(url, tls_stream) {
-                                            Ok((_socket, response)) => {
+                                            Ok((socket, response)) => {
                                                 log::info!("Websocket connected to: {}", server);
                                                 log::info!("Response HTTP code: {}", response.status());
-                                                log::info!("Response contains the following headers:");
-                                                for (ref header, _value) in response.headers() {
-                                                    log::info!("* {}", header);
-                                                }
+                                                self.ws = Some(socket);
                                             }
-                                            Err(e) => {
-                                                log::info!("failed to connect websocket: {}", e)
-                                            }
+                                            Err(e) => log::info!("failed to connect websocket: {}", e),
                                         }
                                     }
                                     Err(e) => log::warn!("failed to configure tls: {e}"),
@@ -720,7 +773,7 @@ impl<'a> ShellCmdApi<'a> for NetCmd {
                         }
                     }
                 }
-                #[cfg(any(feature = "precursor", feature = "renode"))]
+                #[cfg(any(feature = "precursor", feature = "renode", feature = "esp32s31"))]
                 "ping" => {
                     if let Some(name) = tokens.next() {
                         match self.dns.lookup(name) {
@@ -858,12 +911,14 @@ impl<'a> ShellCmdApi<'a> for NetCmd {
     }
 }
 
+#[cfg(not(feature = "esp32s31"))]
 enum Responses {
     Uptime,
     NotFound,
     Buzz,
 }
 
+#[cfg(not(feature = "esp32s31"))]
 fn handle_connection(mut stream: TcpStream, boot_instant: Instant) {
     // the result is implementation dependent, on Xous hardware, this is effectively the same as
     // ticktimer.elapsed_ms()
@@ -915,18 +970,22 @@ fn handle_connection(mut stream: TcpStream, boot_instant: Instant) {
     stream.flush().ok();
 }
 
+#[cfg(not(feature = "esp32s31"))]
 pub struct ThreadPool {
     workers: Vec<Worker>,
     sender: mpsc::Sender<Message>,
 }
 
+#[cfg(not(feature = "esp32s31"))]
 type Job = Box<dyn FnOnce() + Send + 'static>;
 
+#[cfg(not(feature = "esp32s31"))]
 enum Message {
     NewJob(Job),
     Terminate,
 }
 
+#[cfg(not(feature = "esp32s31"))]
 impl ThreadPool {
     /// Create a new ThreadPool.
     ///
@@ -960,6 +1019,7 @@ impl ThreadPool {
     }
 }
 
+#[cfg(not(feature = "esp32s31"))]
 impl Drop for ThreadPool {
     fn drop(&mut self) {
         log::info!("Sending terminate message to all workers.");
@@ -980,11 +1040,13 @@ impl Drop for ThreadPool {
     }
 }
 
+#[cfg(not(feature = "esp32s31"))]
 struct Worker {
     id: usize,
     thread: Option<thread::JoinHandle<()>>,
 }
 
+#[cfg(not(feature = "esp32s31"))]
 impl Worker {
     fn new(id: usize, receiver: Arc<Mutex<mpsc::Receiver<Message>>>) -> Worker {
         let thread = thread::spawn(move || {

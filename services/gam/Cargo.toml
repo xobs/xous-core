@@ -62,6 +62,7 @@ precursor = [
 ]
 hosted = ["utralib/hosted", "sha2/hosted", "keyboard", "trng", "susres", "ux-api/hosted"]
 renode = ["utralib/renode", "sha2/renode", "keyboard", "trng", "susres", "ux-api/renode"]
+esp32s31 = ["utralib/esp32s31", "keyboard", "trng", "susres"]
 bao1x = ["utralib/bao1x", "bao1x-hal-service"]
 debugprint = []
 tts = []

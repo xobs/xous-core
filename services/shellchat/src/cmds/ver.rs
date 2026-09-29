@@ -13,12 +13,18 @@ impl<'a> ShellCmdApi<'a> for Ver {
     fn process(&mut self, args: String, env: &mut CommonEnv) -> Result<Option<String>, xous::Error> {
         use core::fmt::Write;
         let mut ret = String::new();
+        #[cfg(not(feature = "esp32s31"))]
         let helpstring = "ver [ec] [wf200] [soc] [dna] [xous] [ecreset]";
+        // The EC and WF200 sub-commands talk to the ecosystem-manager tunnel,
+        // hardware this board does not have.
+        #[cfg(feature = "esp32s31")]
+        let helpstring = "ver [soc] [dna] [xous]";
 
         let mut tokens = args.split(' ');
 
         if let Some(sub_cmd) = tokens.next() {
             match sub_cmd {
+                #[cfg(not(feature = "esp32s31"))]
                 "ec" => {
                     let (rev, dirty) = env.com.get_ec_git_rev().unwrap();
                     let dirtystr = if dirty { "dirty" } else { "clean" };
@@ -35,6 +41,7 @@ impl<'a> ShellCmdApi<'a> for Ver {
                     );
                     write!(ret, "EC sw tag: {}", ec_ver.to_string()).unwrap();
                 }
+                #[cfg(not(feature = "esp32s31"))]
                 "wf200" => {
                     let wf_ver = env.com.get_wf200_fw_rev().unwrap();
                     write!(ret, "Wf200 fw rev {}.{}.{}", wf_ver.maj, wf_ver.min, wf_ver.rev).unwrap();
@@ -64,6 +71,7 @@ impl<'a> ShellCmdApi<'a> for Ver {
                         precursor_hal::board::BOOKEND_END
                     );
                 }
+                #[cfg(not(feature = "esp32s31"))]
                 "ecreset" => {
                     env.llio.ec_reset().unwrap();
                     env.ticktimer.sleep_ms(4000).unwrap();

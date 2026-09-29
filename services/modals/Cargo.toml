@@ -39,6 +39,7 @@ no-gam = []
 precursor = ["trng", "gam", "tts-frontend"]
 hosted = ["trng", "gam", "tts-frontend"]
 renode = ["trng", "gam", "tts-frontend"]
+esp32s31 = ["trng", "gam"]
 
 bao1x = ["bao1x-hal-service", "no-gam"]
 hosted-baosec = ["ux-api/hosted-baosec", "bao1x-emu", "bao1x-api", "no-gam"]

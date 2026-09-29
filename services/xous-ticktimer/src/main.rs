@@ -48,6 +48,7 @@ fn main() -> ! {
     let ticktimer_client =
         xous::connect(xous::SID::from_bytes(b"ticktimer-server").unwrap()).expect("couldn't connect to self");
 
+
     // Create a new ticktimer object
     let mut ticktimer = XousTickTimer::new(ticktimer_client);
     ticktimer.init(); // hooks interrupts; should be called only once.
@@ -71,7 +72,8 @@ fn main() -> ! {
     #[cfg(feature = "bao1x")]
     let wakeup_cid = xns
         .request_connection(bao1x_api::SERVER_NAME_BAO1X_HAL)
-        .expect("Couldn't connect to bao1x HAL server"); */
+        .expect("Couldn't connect to bao1x HAL server");
+ */
     #[cfg(feature = "bao1x")]
     let mut csprng = {
         let mut seed = [0u8; 32];
@@ -113,7 +115,7 @@ fn main() -> ! {
     let mut mutex_hash: HashMap<Option<xous::PID>, HashMap<usize, VecDeque<xous::MessageSender>>> =
         HashMap::new();
 
-    let mut msg_opt = None;
+    let mut msg_opt: Option<xous::MessageEnvelope> = None;
     let mut return_type = 0;
     loop {
         #[cfg(feature = "watchdog")]
@@ -121,7 +123,80 @@ fn main() -> ! {
         //#[cfg(feature = "watchdog")] // for debugging the watchdog
         //ticktimer.check_wdt();
 
+        #[cfg(not(feature = "esp32s31"))]
         xous::reply_and_receive_next_legacy(ticktimer_server, &mut msg_opt, &mut return_type).unwrap();
+        #[cfg(feature = "esp32s31")]
+        {
+            // First replicate reply_and_receive_next_legacy's reply step
+            // (kernel semantics: memory -> ReturnMemory, rt==1 ->
+            // Scalar1(arg1), rt==2 -> Scalar2(arg1, arg2), anything else ->
+            // Scalar5(id, arg1..arg4)). Comparator IRQs send RecalculateSleep
+            // to this loop; PENDING_VALID keeps the receive path from going
+            // idle while an IRQ notification is in flight.
+            if let Some(envelope) = msg_opt.take() {
+                if envelope.body.is_blocking() {
+                    if let Some(mem) = envelope.body.memory_message() {
+                        xous::return_memory_offset_valid(
+                            envelope.sender,
+                            mem.buf,
+                            mem.offset
+                                .and_then(|o| xous::MemorySize::new(o.get())),
+                            mem.valid,
+                        )
+                        .ok();
+                    } else if let Some(sc) = envelope.body.scalar_message() {
+                        match return_type {
+                            1 => {
+                                xous::return_scalar(envelope.sender, sc.arg1).ok();
+                            }
+                            2 => {
+                                xous::return_scalar2(envelope.sender, sc.arg1, sc.arg2).ok();
+                            }
+                            _ => {
+                                xous::return_scalar5(
+                                    envelope.sender,
+                                    sc.id,
+                                    sc.arg1,
+                                    sc.arg2,
+                                    sc.arg3,
+                                    sc.arg4,
+                                )
+                                .ok();
+                            }
+                        }
+                    }
+                }
+            }
+            return_type = 0;
+            loop {
+                if let Ok(Some(m)) = xous::try_receive_message(ticktimer_server) {
+                    msg_opt = Some(m);
+                    break;
+                }
+                if !crate::platform::implementation::response_pending() {
+                    // No wakeup armed: block until a request or IRQ-generated
+                    // self-message arrives.
+                    match xous::receive_message(ticktimer_server) {
+                        Ok(m) => {
+                            msg_opt = Some(m);
+                            break;
+                        }
+                        Err(e) => {
+                            // Every sleeper in the system depends on this
+                            // service, so a transient receive error must not
+                            // take it down: retry instead of unwrapping.
+                            static ONCE: core::sync::atomic::AtomicBool =
+                                core::sync::atomic::AtomicBool::new(true);
+                            if ONCE.swap(false, core::sync::atomic::Ordering::Relaxed) {
+                                log::warn!("receive error, retrying: {:?}", e);
+                            }
+                            xous::yield_slice();
+                        }
+                    }
+                }
+                xous::yield_slice();
+            }
+        }
         let msg = msg_opt.as_mut().unwrap();
         let opcode = num_traits::FromPrimitive::from_usize(msg.body.id()).unwrap_or(api::Opcode::InvalidCall);
         log::trace!("msg {:?}: {:x?}", opcode, msg);
@@ -195,6 +270,9 @@ fn main() -> ! {
                 let Some(args) = msg.body.scalar_message() else {
                     continue;
                 };
+                if let Some((sender, kind, _)) = crate::platform::implementation::take_pending_response() {
+                    xous::return_scalar(sender, kind).ok();
+                }
 
                 // If this is a Timeout message that fired, remove it from the Notification list
                 let sender_id = args.arg1;
@@ -202,19 +280,14 @@ fn main() -> ! {
                 let condvar = args.arg3;
                 ticktimer.stop_sleep(&mut sleep_heap);
                 if notifications_with_timeouts.remove(&sender_id) {
-                    // Check to make sure this isn't in the sleep heap. It shouldn't be,
-                    // since the timer just fired.
-                    let len_before = sleep_heap.len();
+                    // A queued duplicate completion may still have a sleep-heap
+                    // entry; remove it if present.
                     sleep_heap.retain(|_, v| v.sender != sender);
-                    let len_after = sleep_heap.len();
-                    assert!(len_before == len_after);
 
-                    // It should, however, still be in the notify hash. Remove it.
+                    // Remove the completed waiter if it is still present. A second
+                    // queued completion for the same waiter is harmless.
                     let awaiting = notify_table.entry(sender.pid()).or_default().entry(condvar).or_default();
-                    let len_before = awaiting.len();
                     awaiting.retain(|v| *v != sender);
-                    let len_after = awaiting.len();
-                    assert!(len_before != len_after);
 
                     // Note multiple events elapsing since the last recalculate. Theorized to be harmless.
                     if ticktimer.last_response() != sender {

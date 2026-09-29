@@ -32,6 +32,7 @@ Check for more detailed docs under Modules/cmds "Shell Chat" below
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+#[cfg(not(feature = "esp32s31"))]
 use std::thread;
 
 use gam::UxRegistration;
@@ -151,7 +152,21 @@ struct Repl {
 }
 impl Repl {
     fn new(xns: &xous_names::XousNames, sid: xous::SID) -> Self {
+        log::info!("shellchat: connecting to gam");
         let gam = gam::Gam::new(xns).expect("can't connect to GAM");
+        log::info!("shellchat: gam connected, registering ux");
+
+        #[cfg(feature = "esp32s31")]
+        {
+            for _ in 0..32 {
+                if let Ok(xous::Result::Scalar5(pc, ra, _, _, _)) =
+                    xous::rsyscall(xous::SysCall::PlatformSpecific(0xC0DE_0002, 17, 2, 0, 0, 0, 0))
+                {
+                    log::info!("shellchat: net pc {:08x} caller {:08x}", pc, ra);
+                }
+                std::thread::yield_now();
+            }
+        }
 
         let token = gam
             .register_ux(UxRegistration {
@@ -170,8 +185,10 @@ impl Repl {
                 focuschange_id: Some(ShellOpcode::ChangeFocus.to_u32().unwrap()),
             })
             .expect("couldn't register Ux context for shellchat");
+        log::info!("shellchat: ux registered");
 
         let content = gam.request_content_canvas(token.unwrap()).expect("couldn't get content canvas");
+        log::info!("shellchat: content canvas acquired");
         log::trace!("content canvas {:?}", content);
         let screensize = gam.get_canvas_bounds(content).expect("couldn't get dimensions of content canvas");
         log::trace!("size {:?}", screensize);
@@ -362,7 +379,14 @@ impl Repl {
         }
         log::trace!("shellchat redraw##");
         self.gam.redraw().expect("couldn't redraw screen");
-        // self.gam.request_ime_redraw().expect("couldn't redraw the IME area");
+        // 12.55: at boot (empty history) the content-canvas clear lands after
+        // the IME greeting and erases it, so re-request the IME redraw to paint
+        // the greeting last. Only do this while history is empty: doing it on
+        // every redraw repaints the IME over freshly-drawn command results,
+        // hiding them (the "flips straight back to the IME view" regression).
+        if self.history.is_empty() {
+            self.gam.request_ime_redraw().expect("couldn't redraw the IME area");
+        }
         Ok(())
     }
 }
@@ -401,6 +425,7 @@ fn wrapped_main() -> ! {
 
     let xns = xous_names::XousNames::new().unwrap();
     // unlimited connections allowed, this is a user app and it's up to the app to decide its policy
+    // no-op-rebuild canary 2026-10-30: phase-determinism experiment (12.44), not a functional change
     let shch_sid = xns.register_name(SERVER_NAME_SHELLCHAT, None).expect("can't register server");
     //log::trace!("registered with NS -- {:?}", shch_sid);
 
@@ -408,12 +433,30 @@ fn wrapped_main() -> ! {
     let tts = TtsFrontend::new(&xns).unwrap();
 
     let mut repl = Repl::new(&xns, shch_sid);
+    log::info!("shellchat: repl ready, drawing");
     let mut update_repl = false;
     let mut was_callback = false;
 
     let mut allow_redraw = true;
     let pddb_init_done = Arc::new(AtomicBool::new(false));
+    #[cfg(feature = "esp32s31")]
+    for tid in [2, 4] {
+        if let Ok(xous::Result::Scalar5(pc, _, _, _, _)) =
+            xous::rsyscall(xous::SysCall::PlatformSpecific(0xC0DE_0002, 17, tid, 0, 0, 0, 0))
+        {
+            log::info!("shellchat: net tid {} pc {:08x}", tid, pc);
+        }
+    }
     repl.redraw(pddb_init_done.load(Ordering::SeqCst)).ok();
+    // PDDB readiness is reported by a helper thread on Precursor. On esp32s31
+    // `std::thread::spawn` wedges the CALLING thread: the spawn start-handshake
+    // spins on `[stack_box+0x68] & 1` because the child thread is never
+    // scheduled (boot notes 12.44). Left in the startup path here, that means
+    // this server NEVER reaches its message loop - typed text still renders
+    // because gam's IME draws it, but every Line/Redraw message goes
+    // unanswered, which is exactly "typing works, commands do nothing".
+    // PDDB is not ported to this board yet, so settle the flag directly.
+    #[cfg(not(feature = "esp32s31"))]
     thread::spawn({
         let pddb_init_done = pddb_init_done.clone();
         let main_conn = xous::connect(shch_sid).unwrap();
@@ -428,8 +471,21 @@ fn wrapped_main() -> ! {
             .ok();
         }
     });
+    #[cfg(feature = "esp32s31")]
+    {
+        pddb_init_done.store(true, Ordering::SeqCst);
+        // 12.54: the startup Redraw opcode used to come from a spawned
+        // thread, but std::thread::spawn wedges on this port, so that opcode
+        // was never sent - the panel stayed blank until the first input.
+        // Send it directly so the initial UI paints at boot.
+        let _ = xous::send_message(
+            xous::connect(shch_sid).unwrap(),
+            xous::Message::new_scalar(ShellOpcode::Redraw.to_usize().unwrap(), 0, 0, 0, 0),
+        );
+        log::info!("shellchat: pddb wait skipped (no thread spawn on esp32s31)");
+    }
 
-    log::trace!("starting main loop");
+    log::info!("shellchat: entering main loop");
     #[cfg(feature = "autobasis-ci")]
     {
         log::info!("starting autobasis CI launcher");
@@ -443,6 +499,17 @@ fn wrapped_main() -> ! {
             Some(ShellOpcode::Line) => {
                 let buffer = unsafe { Buffer::from_memory_message(msg.body.memory_message().unwrap()) };
                 let s = buffer.as_flat::<String, _>().unwrap();
+                // 12.54: key-to-screen latency instrumentation. Timestamp
+                // arrival with the ticktimer's ElapsedMs (returns Scalar2).
+                let conn = xous::try_connect(xous::SID::from_bytes(b"ticktimer-server").unwrap()).unwrap();
+                let now = match xous::send_message(
+                    conn,
+                    xous::Message::new_blocking_scalar(ticktimer_server::api::Opcode::ElapsedMs as usize, 0, 0, 0, 0),
+                ) {
+                    Ok(xous::Result::Scalar2(lo, _)) => lo,
+                    _ => 0,
+                };
+                log::info!("key-arrive {}ms: {}", now, s.as_str());
                 log::trace!("shell got input line: {}", s.as_str());
                 #[cfg(feature = "tts")]
                 {
