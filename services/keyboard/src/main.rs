@@ -4,6 +4,11 @@
 mod api;
 use api::*;
 mod mappings;
+// ESP32-S31: USB HID boot-keyboard client. The DWC2 OTG-HS host controller
+// lives in kernel space (user-mode APB access is dropped on this stepping);
+// this module polls the kernel's latest HID boot report via a syscall.
+#[cfg(all(feature = "esp32s31", target_os = "xous"))]
+mod usb_host;
 
 #[cfg(feature = "rawserial")]
 use std::collections::VecDeque;
@@ -31,6 +36,14 @@ mod implementation {
     /// note: the code is structured to use at most 16 rows or 16 cols
     const KBD_ROWS: usize = 9;
     const KBD_COLS: usize = 10;
+
+    /// Shift keys arrive two ways: the built-in key matrix reports them on
+    /// row 8 (cols 5 and 9), while the USB HID path synthesizes row-9
+    /// events carrying the HID modifier usages 0xE1 (left shift) and
+    /// 0xE5 (right shift).
+    fn is_shift_key(rc: &RowCol) -> bool {
+        ((rc.r == 8) && (rc.c == 5 || rc.c == 9)) || ((rc.r == 9) && (rc.c == 0xe1 || rc.c == 0xe5))
+    }
 
     pub(crate) struct Keyboard {
         conn: CID,
@@ -152,7 +165,8 @@ mod implementation {
             let ticktimer = ticktimer_server::Ticktimer::new().expect("couldn't connect to ticktimer");
             let timestamp = ticktimer.elapsed_ms();
 
-            let xns = xous_names::XousNames::new().unwrap();
+            log::error!("kbd: log init done");
+    let xns = xous_names::XousNames::new().unwrap();
 
             let ea = early_settings::EarlySettings::new(&xns).unwrap();
 
@@ -521,7 +535,7 @@ mod implementation {
                     }
                     _ => {
                         // the rest just have one color of shift
-                        if ((rc.r == 8) && (rc.c == 5)) || ((rc.r == 8) && (rc.c == 9)) {
+                        if is_shift_key(rc) {
                             // if the shift key was tapped twice, remove the shift modifier
                             if self.shift_up == false {
                                 //info!("shift down true");
@@ -556,7 +570,7 @@ mod implementation {
                     }
                     _ => {
                         // the rest just have one color of shift
-                        if ((rc.r == 8) && (rc.c == 5)) || ((rc.r == 8) && (rc.c == 9)) {
+                        if is_shift_key(rc) {
                             // only set the shift-up if we didn't previously clear it with a double-tap of
                             // shift
                             if self.shift_down {
@@ -756,12 +770,172 @@ mod implementation {
     }
 }
 
+// ESP32-S31: USB HID boot keyboard. The host controller = kernel-side;
+// this service polls the latest report and maps it through qwerty row 9.
+#[cfg(all(feature = "esp32s31", target_os = "xous"))]
+mod implementation {
+    use crate::*;
+    use crate::mappings::{gui_menu, map_hid};
+
+    pub(crate) struct Keyboard {
+        cid: xous::CID,
+        map: KeyMap,
+        rate: u32,
+        delay: u32,
+        chord_interval: u32,
+        pub debug: u32,
+        usb: Option<usb_host::UsbHost>,
+        shift_down: bool,
+        ctrl_down: bool,
+        alt_down: bool,
+        gui_down: bool,
+    }
+
+    impl Keyboard {
+        pub fn new(sid: xous::SID) -> Keyboard {
+            Keyboard {
+                cid: xous::connect(sid).unwrap(),
+                map: KeyMap::Qwerty,
+                rate: 20,
+                delay: 200,
+                chord_interval: 50,
+                debug: 0,
+                usb: usb_host::UsbHost::new(),
+                shift_down: false,
+                ctrl_down: false,
+                alt_down: false,
+                gui_down: false,
+            }
+        }
+
+        pub fn init(&mut self) {}
+
+        pub fn suspend(&self) {}
+
+        pub fn resume(&self) {}
+
+        pub fn set_map(&mut self, map: KeyMap) { self.map = map; }
+
+        pub fn get_map(&self) -> KeyMap { self.map }
+
+        /// Poll the USB host state machine; returns edge events.
+        pub fn update(&mut self) -> KeyRawStates {
+            match self.usb.as_mut() {
+                Some(u) => u.poll(),
+                None => KeyRawStates::new(),
+            }
+        }
+
+        /// Mirror a startup milestone into the USB driver's uncached scratch
+        /// page (see `usb_host::mark_at`) so progress stays visible over JTAG
+        /// even if the log server has stopped forwarding.
+        pub fn mark(&self, milestone: u32) {
+            if let Some(u) = self.usb.as_ref() {
+                u.mark(milestone);
+            }
+        }
+
+        pub(crate) fn track_chord(&mut self, _krs: &KeyRawStates) -> Vec<char> { Vec::new() }
+
+        pub(crate) fn track_keys(&mut self, krs: &KeyRawStates) -> Vec<char> {
+            // USB reports arrive as synthetic RowCol{r: 9, c: <HID usage>}
+            // events (usb_host::diff_report). Usage 0xe0..0xe7 are the
+            // modifier keys; diff_report re-asserts a held modifier in EVERY
+            // report and emits a keyup only when it leaves the report, so the
+            // latch is updated from keyups first, then keydowns, so a shifted
+            // character in the same report sees its modifier already set.
+            for rc in krs.keyups.iter() {
+                if rc.r == 9 && (0xe0..=0xe7).contains(&rc.c) {
+                    match rc.c & 0x7 {
+                        0x0 | 0x4 => self.ctrl_down = false,
+                        0x1 | 0x5 => self.shift_down = false,
+                        0x2 | 0x6 => self.alt_down = false,
+                        0x3 | 0x7 => {
+                            gui_menu(&mut self.gui_down, false);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let mut ks: Vec<char> = Vec::new();
+            // The USB batching path places the latest absolute modifier state
+            // after the character events. Latch every modifier first so a
+            // Shift+= burst always produces '+', regardless of report order.
+            for rc in krs.keydowns.iter() {
+                if rc.r == 9 && (0xe0..=0xe7).contains(&rc.c) {
+                    match rc.c & 0x7 {
+                        0x0 | 0x4 => self.ctrl_down = true,
+                        0x1 | 0x5 => self.shift_down = true,
+                        0x2 | 0x6 => self.alt_down = true,
+                        0x3 | 0x7 => {
+                            if let Some(c) = gui_menu(&mut self.gui_down, true) {
+                                ks.push(c);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for rc in krs.keydowns.iter() {
+                if rc.r != 9 || (0xe0..=0xe7).contains(&rc.c) {
+                    continue;
+                }
+                if self.ctrl_down || self.alt_down {
+                    // Deliberately ignored. This IME consumes only 0x08
+                    // (backspace), 0x0d (commit line), 0x11..0x14 (F1-F4 ->
+                    // insert prediction slot) and the arrow characters; there is
+                    // no 0x15 or ESC handling. Synthesizing control codes for
+                    // Ctrl-<letter> instead pushed unrenderable glyphs into the
+                    // input line (measured: Ctrl-U left a replacement box, and
+                    // the line still needed 0x0d to commit).
+                    continue;
+                }
+                let sc = map_hid(*rc);
+                let ch = if self.shift_down { sc.shift.or(sc.key) } else { sc.key };
+                if let Some(c) = ch {
+                    ks.push(c);
+                }
+            }
+            ks
+        }
+
+        pub fn set_repeat(&mut self, rate: u32, delay: u32) {
+            self.rate = rate;
+            self.delay = delay;
+        }
+
+        pub fn set_chord_interval(&mut self, delay: u32) { self.chord_interval = delay; }
+
+        pub fn is_repeating_key(&self) -> bool { false }
+
+        pub(crate) fn get_repeat_check_interval(&self) -> u32 { self.rate }
+
+        pub(crate) fn poll(&mut self) {}
+    }
+}
+
 fn main() -> ! {
     use crate::implementation::Keyboard;
+    log::error!("kbd: main enter");
     log_server::init_wait().unwrap();
-    log::set_max_level(log::LevelFilter::Info);
+    #[cfg(feature = "esp32s31")]
+    // Keep the service quiet in production: per-poll and per-report diagnostics
+    // are available by raising this to Trace during USB bring-up.
+    log::set_max_level(log::LevelFilter::Error);
+    #[cfg(not(feature = "esp32s31"))]
+    log::set_max_level(log::LevelFilter::Trace);
+
+    #[cfg(all(feature = "esp32s31", target_os = "xous"))]
+    std::panic::set_hook(Box::new(|info| {
+        // Raw kernel console, not the log crate: the default hook sends through
+        // xous-log, whose blocking lend is what parked this service, so a crash
+        // here would be both silent and self-wedging. Console output shows up in
+        // the capture as a PlatformSpecific(0xc0de0001) record.
+        println!("KBDPANIC: {}", info);
+    }));
     info!("my PID is {}", xous::process::id());
 
+    log::error!("kbd: log init done");
     let xns = xous_names::XousNames::new().unwrap();
     // connections expected:
     //  - GAM
@@ -776,18 +950,43 @@ fn main() -> ! {
     let kbd_sid = xns.register_name(api::SERVER_NAME_KBD, Some(4)).expect("can't register server");
     #[cfg(not(target_os = "xous"))]
     let kbd_sid = xns.register_name(api::SERVER_NAME_KBD, Some(5)).expect("can't register server");
-    log::trace!("registered with NS -- {:?}", kbd_sid);
+    #[cfg(all(feature = "esp32s31", target_os = "xous"))]
+    let kbd_sid = xns.register_name(api::SERVER_NAME_KBD, Some(5)).expect("can't register server");
+    log::error!("kbd: registered");
 
+    log::error!("kbd: ns done");
     // Create a new kbd object
     let mut kbd = Keyboard::new(kbd_sid);
     kbd.init();
+    // Milestone 2: the service struct exists (so UsbHost::new returned and
+    // `init()` ran). Everything after this is a candidate park point.
+    kbd.mark(2);
 
     // register a suspend/resume listener
     let self_cid = xous::connect(kbd_sid).expect("couldn't create suspend callback connection");
+    kbd.mark(0x21); // past the self-connect for the suspend callback
+    log::error!("kbd: past self-connect");
+    // Bring-up gate; the underlying bug is still open. The susres *server* parks
+    // in `xns.register_name(SERVER_NAME_SUSRES, None)` - it logs "my PID is 5"
+    // but never the post-registration trace at main.rs:610 - so this blocking
+    // registration strands every subscriber: the keyboard service never reaches
+    // its loop, and shellchat then blocks on the keyboard in turn. Suspend/resume
+    // is out of scope for the bring-up (see esp32-s31-boot.md 12.70).
+    #[cfg(not(feature = "esp32s31"))]
     let mut susres = susres::Susres::new(None, &xns, Opcode::SuspendResume as u32, self_cid)
         .expect("couldn't create suspend/resume object");
+    kbd.mark(0x22); // suspend/resume handshake stage (gated on this port)
 
     // start a thread that can ping the keyboard loop when a key is held down
+    // ESP32-S31: do NOT create the ticktimer connection up front.  Boot
+    // order races mean the ticktimer server usually doesn't exist yet, and
+    // a blocking Connect parks this thread in a retry-yield spin that
+    // starves PID2's main thread out of the scheduler entirely (the
+    // connect then never completes: deadlock).  Try-connect lazily in the
+    // idle path instead; until the server exists, yield by spinning.
+    #[cfg(all(feature = "esp32s31", target_os = "xous"))]
+    let mut tt_conn: Option<CID> = None;
+    #[cfg(not(all(feature = "esp32s31", target_os = "xous")))]
     let ticktimer = ticktimer_server::Ticktimer::new().unwrap();
 
     let mut listener_conn: Option<CID> = None;
@@ -798,7 +997,33 @@ fn main() -> ! {
     let mut observer_op: Option<usize> = None;
 
     let mut vibe = false;
-    let llio = llio::Llio::new(&xns);
+    // Startup liveness bracket.  This is the last step before the service
+    // loop, and `Llio::new` issues a name request plus a `connect` through
+    // xous-names - precisely the pattern the comment above says deadlocks on
+    // this port (the connecting thread's retry-yield starves the server's
+    // main thread, so the connect never completes).  The loop probes below
+    // never fired, so this is where the flow stops.
+    #[cfg(all(feature = "esp32s31", target_os = "xous"))]
+    log::error!("kbd: pre-llio");
+    kbd.mark(0x23); // the pre-llio log send returned (log-server health probe)
+    // LLIO is not used on this port beyond a commented-out WFI override and a
+    // `vibe()` call (no haptics device), and its client constructor blocks in an
+    // IPC handshake that never completes here - the same class as the susres
+    // wedge above. Keep it absent on esp32s31 so the service can reach its
+    // loop.
+    #[cfg(feature = "esp32s31")]
+    let llio: Option<llio::Llio> = None;
+    #[cfg(not(feature = "esp32s31"))]
+    let llio: Option<llio::Llio> = Some(llio::Llio::new(&xns));
+    // Milestone 3: the llio name request + connect returned.
+    kbd.mark(3);
+    #[cfg(all(feature = "esp32s31", target_os = "xous"))]
+    log::error!("kbd: post-llio");
+    // Milestone 4: the blocking log send above completed. MARK stuck at 3 with
+    // the log line missing is the signature of a wedged log server (a `log`
+    // call is a blocking send); MARK at 4 with no TRAC means the park is
+    // instead inside the first `update()`/`poll()` pass.
+    kbd.mark(4);
     /*{
         log::warn!("kbd server is overriding WFI for debugging, remember to disable for production");
         llio.wfi_override(true).unwrap();
@@ -812,14 +1037,116 @@ fn main() -> ! {
     #[cfg(feature = "rawserial")]
     let mut blocking_queue = VecDeque::<usize>::new();
 
-    log::trace!("starting main loop");
+    // esp32s31 idle pacing.  The ticktimer server's `SleepMs` never answers on
+    // this port: the JTAG-visible poll counter froze at 321 while the channel-1
+    // HID ring stayed armed in hardware, i.e. the loop parked in the blocking
+    // sleep.  Pace with a bounded spin plus a kernel yield instead - the yield is
+    // a syscall with no IPC round-trip to wedge, and the port's preemption path
+    // is live, so this does not starve the other services.
+    #[cfg(all(feature = "esp32s31", target_os = "xous"))]
+    macro_rules! kbd_sleep_ms { ($tt:ident, $ms:expr) => {{
+        let mut n = ($ms) * 60_000usize;
+        while n != 0 {
+            n -= 1;
+            core::hint::spin_loop();
+        }
+        xous::yield_slice();
+    }}}
     loop {
-        let msg = xous::receive_message(kbd_sid).unwrap(); // this blocks until we get a message
+        // ESP32-S31: poll the USB host state machine every iteration; never
+        // block in receive (no CLIC interrupts = nothing would wake us).
+        // Bracketed liveness probe: the missing idle-branch log could mean the
+        // loop never runs OR that `update()` never returns (the Detect phase has
+        // multi-second bounded spins). pre/post around update separates them.
+        #[cfg(all(feature = "esp32s31", target_os = "xous"))]
+        let n_iter = {
+            static mut ITER: u32 = 0;
+            unsafe {
+                ITER = ITER.wrapping_add(1);
+                ITER
+            }
+        };
+        #[cfg(all(feature = "esp32s31", target_os = "xous"))]
+        if n_iter == 1 || n_iter % 50 == 0 {
+            log::info!("kbd loop pre-update#{}", n_iter);
+        }
+        #[cfg(all(feature = "esp32s31", target_os = "xous"))]
+        let rawstates = kbd.update();
+        #[cfg(all(feature = "esp32s31", target_os = "xous"))]
+        if n_iter == 1 || n_iter % 50 == 0 {
+            log::info!("kbd loop post-update#{}", n_iter);
+        }
+        #[cfg(all(feature = "esp32s31", target_os = "xous"))]
+        if !rawstates.keydowns.is_empty() || !rawstates.keyups.is_empty() {
+            // Run the shared key pipeline (listeners etc.) for these events.
+            let kc: Vec<char> = kbd.track_keys(&rawstates);
+            for key in kc.iter() {
+                if let Some(conn) = listener_conn {
+                    let _ = xous::try_send_message(
+                        conn,
+                        xous::Message::new_scalar(
+                            listener_op.unwrap(),
+                            *key as u32 as usize, 0, 0, 0,
+                        ),
+                    );
+                }
+                if observer_conn.is_some() && observer_op.is_some() {
+                    let _ = xous::try_send_message(
+                        observer_conn.unwrap(),
+                        xous::Message::new_scalar(observer_op.unwrap(), 0, 0, 0, 0),
+                    );
+                }
+            }
+        }
+        let msg = match xous::try_receive_message(kbd_sid) {
+            Ok(Some(msg)) => Some(msg),
+            _ => None,
+        };
+        let msg = match msg {
+            Some(msg) => msg,
+            None => {
+                // Liveness probe.  `kbd_sleep_ms!` is a raw request to the
+                // ticktimer server: if that server never answers, this loop
+                // parks here and the USB state machine never advances - which
+                // is what the missing Detect traces suggested.  pre/post lines
+                // around the sleep distinguish "parked in the sleep" from
+                // "never reached the loop at all".
+                #[cfg(feature = "esp32s31")]
+                let idle = {
+                    static mut IDLE: u32 = 0;
+                    unsafe {
+                        IDLE = IDLE.wrapping_add(1);
+                        IDLE
+                    }
+                };
+                #[cfg(feature = "esp32s31")]
+                if idle == 1 || idle % 200 == 0 {
+                    log::info!("kbd idle pre#{}", idle);
+                }
+                // Yield with a real delay when idle: without this the poll
+                // above spins at 100% CPU and starves every other service
+                // on the cooperative scheduler (gam, shellchat, log server
+                // all wedge behind this loop).
+                #[cfg(all(feature = "esp32s31", target_os = "xous"))]
+                kbd_sleep_ms!(tt_conn, 5);
+                #[cfg(not(all(feature = "esp32s31", target_os = "xous")))]
+                ticktimer.sleep_ms(5).ok();
+                #[cfg(feature = "esp32s31")]
+                if idle == 1 || idle % 200 == 0 {
+                    log::info!("kbd idle post#{}", idle);
+                }
+                continue;
+            }
+        };
         log::trace!("Message: {:?}", msg);
         match FromPrimitive::from_usize(msg.body.id()) {
+            Some(Opcode::HandlerTrigger) => { log::error!("kbd: trigger"); },
             Some(Opcode::SuspendResume) => xous::msg_scalar_unpack!(msg, token, _, _, _, {
                 kbd.suspend();
+                #[cfg(not(feature = "esp32s31"))]
                 susres.suspend_until_resume(token).expect("couldn't execute suspend/resume");
+                #[cfg(feature = "esp32s31")]
+                let _ = token; // no suspend/resume registration on this port
                 kbd.resume();
             }),
             Some(Opcode::Vibe) => {
@@ -830,7 +1157,11 @@ fn main() -> ! {
                 if blocking_queue.len() != 0 {
                     // we have a pending byte in the queue, return it.
                     let k_prime = blocking_queue.pop_front().unwrap();
-                    xous::return_scalar2(msg.sender, k_prime, 0).unwrap();
+                    // A reply can fail with ShareViolation if the client's
+                    // request has already been torn down (e.g. it timed out or
+                    // died). Panicking here put the whole service into a
+                    // restart loop, so the reply is best-effort.
+                    let _ = xous::return_scalar2(msg.sender, k_prime, 0);
                 } else {
                     // by simply storing the sender address and not returning a value,
                     // the sender will remain blocked until the return value is generated
@@ -929,9 +1260,9 @@ fn main() -> ! {
                             if blocking_queue.len() != 0 {
                                 blocking_queue.push_back(k);
                                 let k_prime = blocking_queue.pop_front().unwrap();
-                                xous::return_scalar2(listener, k_prime, 0).unwrap();
+                                let _ = xous::return_scalar2(listener, k_prime, 0);
                             } else {
-                                xous::return_scalar2(listener, k, 0).unwrap();
+                                let _ = xous::return_scalar2(listener, k, 0);
                             }
                         }
                     }
@@ -1023,6 +1354,15 @@ fn main() -> ! {
                 }
             }),
             Some(Opcode::HandlerTrigger) => {
+                // 12.54: on esp32s31 this handler used KeyRawStates::new()
+                // and NEVER called kbd.update() - so the USB host state
+                // machine was driven exactly once at startup and then
+                // parked forever (HPRT stays 0, no enumeration, no keys).
+                // Poll the state machine on every trigger, like the other
+                // targets do.
+                #[cfg(all(feature = "esp32s31", target_os = "xous"))]
+                let rawstates = kbd.update();
+                #[cfg(not(all(feature = "esp32s31", target_os = "xous")))]
                 let rawstates = kbd.update();
 
                 if raw_listener_conn.is_some()
@@ -1086,7 +1426,9 @@ fn main() -> ! {
                 // handle the true async listeners
                 if kc.len() > 0 && listener_conn.is_some() && listener_op.is_some() {
                     if vibe {
-                        llio.vibe(llio::VibePattern::Short).unwrap();
+                        if let Some(l) = llio.as_ref() {
+                            let _ = l.vibe(llio::VibePattern::Short);
+                        }
                     }
                     for kv in kc.chunks(4) {
                         let mut keys: [char; 4] = ['\u{0000}', '\u{0000}', '\u{0000}', '\u{0000}'];
@@ -1112,9 +1454,23 @@ fn main() -> ! {
                 if kbd.is_repeating_key() {
                     log::trace!("keydowns hold");
                     // fire a second call to check if we should transition to a repeating state
+                    #[cfg(all(feature = "esp32s31", target_os = "xous"))]
+                    kbd_sleep_ms!(tt_conn, kbd.get_repeat_check_interval() as usize);
+                    #[cfg(not(all(feature = "esp32s31", target_os = "xous")))]
                     ticktimer.sleep_ms(kbd.get_repeat_check_interval() as _).unwrap();
                     kbd.poll();
                     // this is highly likely to overflow; if it does, just discard any excess
+                    xous::try_send_message(
+                        self_cid,
+                        xous::Message::new_scalar(Opcode::HandlerTrigger.to_usize().unwrap(), 0, 0, 0, 0),
+                    )
+                    .ok();
+                }
+                // 12.54: pace the state machine even when idle. Without this
+                // re-trigger the esp32s31 host stalls after the first poll.
+                #[cfg(all(feature = "esp32s31", target_os = "xous"))]
+                {
+                    kbd_sleep_ms!(tt_conn, 100);
                     xous::try_send_message(
                         self_cid,
                         xous::Message::new_scalar(Opcode::HandlerTrigger.to_usize().unwrap(), 0, 0, 0, 0),

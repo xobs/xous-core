@@ -12,3 +12,6 @@ pub(crate) use azerty::*;
 #[rustfmt::skip] // this file is a lookup table. Allow wide columns.
 mod dvorak;
 pub(crate) use dvorak::*;
+#[rustfmt::skip] // this file is a lookup table. Allow wide columns.
+mod hid;
+pub(crate) use hid::*;

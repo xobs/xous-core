@@ -69,6 +69,61 @@ pub(crate) fn map_qwerty(code: RowCol) -> ScanCode {
         // this one is OK
         (5, 2) => ScanCode{key: Some('∴'), shift: Some('∴'), hold: None, alt: Some('∴')},
 
+        // Row 9 = USB HID boot-keyboard usage codes (esp32s31 synthetic row);
+        // col = the HID usage ID. Standard US layout.
+        (9, 4) => ScanCode{key: Some('a'), shift: Some('A'), hold: None, alt: None},
+        (9, 5) => ScanCode{key: Some('b'), shift: Some('B'), hold: None, alt: None},
+        (9, 6) => ScanCode{key: Some('c'), shift: Some('C'), hold: None, alt: None},
+        (9, 7) => ScanCode{key: Some('d'), shift: Some('D'), hold: None, alt: None},
+        (9, 8) => ScanCode{key: Some('e'), shift: Some('E'), hold: None, alt: None},
+        (9, 9) => ScanCode{key: Some('f'), shift: Some('F'), hold: None, alt: None},
+        (9, 10) => ScanCode{key: Some('g'), shift: Some('G'), hold: None, alt: None},
+        (9, 11) => ScanCode{key: Some('h'), shift: Some('H'), hold: None, alt: None},
+        (9, 12) => ScanCode{key: Some('i'), shift: Some('I'), hold: None, alt: None},
+        (9, 13) => ScanCode{key: Some('j'), shift: Some('J'), hold: None, alt: None},
+        (9, 14) => ScanCode{key: Some('k'), shift: Some('K'), hold: None, alt: None},
+        (9, 15) => ScanCode{key: Some('l'), shift: Some('L'), hold: None, alt: None},
+        (9, 16) => ScanCode{key: Some('m'), shift: Some('M'), hold: None, alt: None},
+        (9, 17) => ScanCode{key: Some('n'), shift: Some('N'), hold: None, alt: None},
+        (9, 18) => ScanCode{key: Some('o'), shift: Some('O'), hold: None, alt: None},
+        (9, 19) => ScanCode{key: Some('p'), shift: Some('P'), hold: None, alt: None},
+        (9, 20) => ScanCode{key: Some('q'), shift: Some('Q'), hold: None, alt: None},
+        (9, 21) => ScanCode{key: Some('r'), shift: Some('R'), hold: None, alt: None},
+        (9, 22) => ScanCode{key: Some('s'), shift: Some('S'), hold: None, alt: None},
+        (9, 23) => ScanCode{key: Some('t'), shift: Some('T'), hold: None, alt: None},
+        (9, 24) => ScanCode{key: Some('u'), shift: Some('U'), hold: None, alt: None},
+        (9, 25) => ScanCode{key: Some('v'), shift: Some('V'), hold: None, alt: None},
+        (9, 26) => ScanCode{key: Some('w'), shift: Some('W'), hold: None, alt: None},
+        (9, 27) => ScanCode{key: Some('x'), shift: Some('X'), hold: None, alt: None},
+        (9, 28) => ScanCode{key: Some('y'), shift: Some('Y'), hold: None, alt: None},
+        (9, 29) => ScanCode{key: Some('z'), shift: Some('Z'), hold: None, alt: None},
+        (9, 30) => ScanCode{key: Some('1'), shift: Some('!'), hold: None, alt: None},
+        (9, 31) => ScanCode{key: Some('2'), shift: Some('@'), hold: None, alt: None},
+        (9, 32) => ScanCode{key: Some('3'), shift: Some('#'), hold: None, alt: None},
+        (9, 33) => ScanCode{key: Some('4'), shift: Some('$'), hold: None, alt: None},
+        (9, 34) => ScanCode{key: Some('5'), shift: Some('%'), hold: None, alt: None},
+        (9, 35) => ScanCode{key: Some('6'), shift: Some('^'), hold: None, alt: None},
+        (9, 36) => ScanCode{key: Some('7'), shift: Some('&'), hold: None, alt: None},
+        (9, 37) => ScanCode{key: Some('8'), shift: Some('*'), hold: None, alt: None},
+        (9, 38) => ScanCode{key: Some('9'), shift: Some('('), hold: None, alt: None},
+        (9, 39) => ScanCode{key: Some('0'), shift: Some(')'), hold: None, alt: None},
+        (9, 40) => ScanCode{key: Some(0x0a_u8.into()), shift: Some(0x0a_u8.into()), hold: None, alt: None}, // enter
+        (9, 41) => ScanCode{key: Some(0x1b_u8.into()), shift: Some(0x1b_u8.into()), hold: None, alt: None}, // escape
+        (9, 42) => ScanCode{key: Some(0x8_u8.into()), shift: Some(0x8_u8.into()), hold: None, alt: None}, // backspace
+        (9, 43) => ScanCode{key: Some(0x9_u8.into()), shift: Some(0x9_u8.into()), hold: None, alt: None}, // tab
+        (9, 44) => ScanCode{key: Some(' '), shift: Some(' '), hold: None, alt: None},
+        (9, 45) => ScanCode{key: Some('-'), shift: Some('_'), hold: None, alt: None},
+        (9, 46) => ScanCode{key: Some('='), shift: Some('+'), hold: None, alt: None},
+        (9, 47) => ScanCode{key: Some('['), shift: Some('{'), hold: None, alt: None},
+        (9, 48) => ScanCode{key: Some(']'), shift: Some('}'), hold: None, alt: None},
+        (9, 49) => ScanCode{key: Some('\\'), shift: Some('|'), hold: None, alt: None},
+        (9, 51) => ScanCode{key: Some(';'), shift: Some(':'), hold: None, alt: None},
+        (9, 52) => ScanCode{key: Some('\''), shift: Some('"'), hold: None, alt: None},
+        (9, 53) => ScanCode{key: Some('`'), shift: Some('~'), hold: None, alt: None},
+        (9, 54) => ScanCode{key: Some(','), shift: Some('<'), hold: None, alt: None},
+        (9, 55) => ScanCode{key: Some('.'), shift: Some('>'), hold: None, alt: None},
+        (9, 56) => ScanCode{key: Some('/'), shift: Some('?'), hold: None, alt: None},
+
         _ => ScanCode {key: None, shift: None, hold: None, alt: None}
     }
 }
