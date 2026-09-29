@@ -10,11 +10,17 @@ mod precursor;
 #[cfg(any(feature = "hosted", feature = "renode", feature = "precursor"))]
 pub use precursor::*;
 
+#[cfg(feature = "esp32s31")]
+mod esp32s31;
+#[cfg(feature = "esp32s31")]
+pub use esp32s31::*;
+
 // Dummy configuration to allow cargo doc to run - this has no board specified
 #[cfg(any(
     all(
         not(any(feature = "board-baosec", feature = "hosted-baosec")),
-        not(any(feature = "hosted", feature = "renode", feature = "precursor"))
+        not(any(feature = "hosted", feature = "renode", feature = "precursor")),
+        not(feature = "esp32s31")
     ),
     doc
 ))]
@@ -23,7 +29,8 @@ mod doc;
 #[cfg(any(
     all(
         not(any(feature = "board-baosec", feature = "hosted-baosec")),
-        not(any(feature = "hosted", feature = "renode", feature = "precursor"))
+        not(any(feature = "hosted", feature = "renode", feature = "precursor")),
+        not(feature = "esp32s31")
     ),
     doc
 ))]

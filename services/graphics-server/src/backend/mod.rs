@@ -12,3 +12,8 @@ pub use crate::backend::betrusted::*;
 mod bao1x;
 #[cfg(feature = "board-baosor")]
 pub use crate::backend::bao1x::*;
+
+#[cfg(feature = "esp32s31")]
+mod esp32s31;
+#[cfg(feature = "esp32s31")]
+pub use crate::backend::esp32s31::*;

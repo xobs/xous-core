@@ -119,6 +119,11 @@ impl XousDisplay {
 
     pub fn native_buffer(&mut self) -> &mut [u32; FB_SIZE] { &mut self.emulated_buffer }
 
+    /// Coalescing hook used by the shared main loop: draw sites call redraw()
+    /// (which paints immediately on this backend) and the loop calls commit()
+    /// once per handled message, so there is nothing further to do here.
+    pub fn commit(&mut self) {}
+
     pub fn redraw(&mut self) { self.emulated_to_native(); }
 
     fn emulated_to_native(&mut self) {

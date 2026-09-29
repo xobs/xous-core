@@ -122,12 +122,12 @@ pub const MAX_HEIGHT: u8 = {{.Font.Size}};
 pub const CODEPOINTS: [u32; {{.GS.CodepointsLen}}] = [
 {{.GS.Codepoints}}];
 
-#[cfg(any(feature="precursor", feature="renode"))]
+#[cfg(any(feature="precursor", feature="renode", feature="esp32s31"))]
 pub static GLYPH_LOCATION: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 pub const GLYPH_LEN: usize = {{.GS.GlyphsLen}};
 
 pub fn glyphs() -> &'static [u32] {
-    #[cfg(any(feature="precursor", feature="renode"))]
+    #[cfg(any(feature="precursor", feature="renode", feature="esp32s31"))]
     unsafe {
         let data: *const u32 = core::ptr::with_exposed_provenance::<u32>(GLYPH_LOCATION.load(core::sync::atomic::Ordering::SeqCst) as usize);
         core::slice::from_raw_parts(data, GLYPH_LEN)
@@ -185,8 +185,16 @@ const fontmapTemplate = `#![cfg_attr(rustfmt, rustfmt_skip)]
 // The order of these modules affects the link order in the loader, which is referred to in the graphics engine.
 // To make changes, see <xous_root>/libs/blitstr2/codegen/main.go
 #![allow(dead_code)]
-#[cfg(not(feature = "bao1x"))]
+#[cfg(all(not(feature = "bao1x"), not(feature = "esp32s31")))]
 pub const FONT_BASE: usize = 0x2053_0000;
+// ESP32-S31: 0x2053_0000 is inside the APB/MMIO window, so the font ROM is
+// staged in PSRAM instead - immediately above the LCD framebuffer map
+// (0x5000_0000 + 0xC0000), inside the writable low 4 MiB. The loader
+// copies its .fontdata section there and RPT-reserves the pages; every
+// process root already carries the slot-320 PSRAM identity L0, so the
+// fonts are readable at VA == PA with no map_memory call.
+#[cfg(all(not(feature = "bao1x"), feature = "esp32s31"))]
+pub const FONT_BASE: usize = 0x500C_0000;
 
 // NOTE: this list must be in alphabetical order since Rust 1.91.0. If it is not alphabetized,
 // the linker will re-order them into allphabetical order, messing up the offsets.

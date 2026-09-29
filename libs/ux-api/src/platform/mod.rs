@@ -12,3 +12,8 @@ pub use baosor::*;
 mod precursor;
 #[cfg(any(feature = "hosted", feature = "renode", feature = "precursor"))]
 pub use precursor::*;
+
+#[cfg(feature = "esp32s31")]
+mod esp32s31;
+#[cfg(feature = "esp32s31")]
+pub use esp32s31::*;

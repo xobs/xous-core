@@ -556,12 +556,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Retain early loader diagnostics. S31 uses its krn_l0 UART alias;
             // the legacy 0xffcf0000 mapping is compiled out for this target.
             builder.add_loader_feature("early-printk");
-            // Core services plus the USB keyboard. Graphics and networking
-            // join in their respective commits.
-            for service in base_pkgs
+            // Graphics bundle. Shellchat joins with networking in the next commit.
+            for service in gfx_base_pkgs
                 .iter()
-                .chain(["spinor", "llio", "trng", "early_settings", "keyboard"].iter())
                 .map(|s| s.to_string())
+                .chain(
+                    ["gam", "modals", "trng", "ime-frontend", "ime-plugin-shell"]
+                        .iter()
+                        .map(|s| s.to_string()),
+                )
                 .chain(get_cratespecs())
             {
                 builder.add_service(&service, LoaderRegion::Flash);

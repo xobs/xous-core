@@ -22,9 +22,15 @@ impl Clone for Gfx {
 impl Gfx {
     pub fn new(xns: &xous_names::XousNames) -> Result<Self, xous::Error> {
         REFCOUNT.fetch_add(1, Ordering::Relaxed);
-        let conn = xns
-            .request_connection_blocking(crate::service::api::SERVER_NAME_GFX)
-            .expect("Can't connect to GFX");
+        // esp32s31: request_connection_blocking() hung forever when the
+        // graphics server hadn't finished registering yet. Use the
+        // non-blocking form and retry with yields until it exists.
+        let conn = loop {
+            match xns.request_connection(crate::service::api::SERVER_NAME_GFX) {
+                Ok(c) => break c,
+                Err(_) => xous::yield_slice(),
+            }
+        };
         Ok(Gfx { conn })
     }
 
@@ -234,11 +240,13 @@ impl Gfx {
     /// println!("Screen size: {}x{}", screen_dimensions.x, screen_dimensions.y);
     /// ```
     pub fn screen_size(&self) -> Result<Point, xous::Error> {
+        log::info!("gfx: screen_size send");
         let response = send_message(
             self.conn,
             Message::new_blocking_scalar(GfxOpcode::ScreenSize.to_usize().unwrap(), 0, 0, 0, 0),
         )
         .expect("ScreenSize message failed");
+        log::info!("gfx: screen_size returned");
         if let xous::Result::Scalar5(_, x, y, _, _) = response {
             Ok(Point::new(x as _, y as _))
         } else {

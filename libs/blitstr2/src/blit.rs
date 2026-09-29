@@ -286,7 +286,7 @@ pub fn xor_glyph_2x(fb: &mut FrBuf, p: (isize, isize), gs: &GlyphSprite, xor: bo
             // compute partial masks to prevent glyphs from "spilling over" the clip rectangle
             let mut partial_mask_lo = 0xffff_ffff;
             let mut partial_mask_hi = 0xffff_ffff;
-            let x1_2x = px + ((gs.wide as isize) << 1) - 1;
+            let x1_2x = px + gs.wide as isize - 1;
             if x0 < cr.min.x as isize || x1_2x >= cr.max.x as isize {
                 let x0a = if x0 < cr.min.x as isize { cr.min.x as isize } else { x0 };
                 let x1a = if x1_2x >= cr.max.x as isize { cr.max.x as isize } else { x1_2x };

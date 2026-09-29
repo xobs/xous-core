@@ -1543,12 +1543,12 @@ pub const CODEPOINTS: [u32; 1368] = [
 0x1FAF6,
 ];
 
-#[cfg(any(feature="precursor", feature="renode"))]
+#[cfg(any(feature="precursor", feature="renode", feature="esp32s31"))]
 pub static GLYPH_LOCATION: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 pub const GLYPH_LEN: usize = 10944;
 
 pub fn glyphs() -> &'static [u32] {
-    #[cfg(any(feature="precursor", feature="renode"))]
+    #[cfg(any(feature="precursor", feature="renode", feature="esp32s31"))]
     unsafe {
         let data: *const u32 = core::ptr::with_exposed_provenance::<u32>(GLYPH_LOCATION.load(core::sync::atomic::Ordering::SeqCst) as usize);
         core::slice::from_raw_parts(data, GLYPH_LEN)

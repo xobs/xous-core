@@ -207,6 +207,11 @@ impl XousDisplay {
 
     pub fn screen_size(&self) -> Point { Point::new(FB_WIDTH_PIXELS as i16, FB_LINES as i16) }
 
+    /// Coalescing hook used by the shared main loop: draw sites call redraw()
+    /// (which paints immediately on this backend) and the loop calls commit()
+    /// once per handled message, so there is nothing further to do here.
+    pub fn commit(&mut self) {}
+
     pub fn redraw(&mut self) {
         let mut busy_count = 0;
         let mut dirty_count = 0;
