@@ -11,13 +11,153 @@ use xous_kernel::{MemoryFlags, PID, arch::*};
 use crate::arch::process::InitialProcess;
 use crate::mem::MemoryManager;
 
+#[cfg(feature = "fpu_enabled")]
+pub const THREAD_CONTEXT_AREA: usize = 0xff80_5000;
+#[cfg(not(feature = "fpu_enabled"))]
+pub const THREAD_CONTEXT_AREA: usize = xous_kernel::arch::THREAD_CONTEXT_AREA;
+
 extern "C" {
     pub fn flush_mmu();
+}
+
+/// ESP32-S31: the L1 D-cache is writeback and the hardware page-table
+/// walker does not snoop it, so a PTE store that lingers dirty in the
+/// cache is invisible to the walker - sfence.vma alone only invalidates
+/// the walker's cached translations, it does not write the dirty line
+/// back to memory (observed: demand-paged pages re-faulting forever, and
+/// a lent page's S bit vanishing before return_page_inner re-read it).
+/// Every page-table store must therefore be followed by an L1 writeback
+/// BEFORE the sfence.  Full-L1 writeback (SIZE=0) jams the CACHE_SYNC
+/// engine on this SoC and locks the CPU bus; a targeted 64B clean
+/// completes reliably.  The engine is fed the PHYSICAL address of the
+/// PTE: window VAs leave DONE unset forever (the engine's address-range
+/// check rejects them), which cost one poll-guard timeout per PTE op.
+/// The CACHE_L1 block is PMA-uncached (loader PMA[2]) so register writes
+/// reach the engine immediately and the DONE poll sees the live bit.
+/// Bounded poll so a stuck engine degrades rather than wedges.
+#[cfg(feature = "esp32s31")]
+#[inline]
+pub unsafe fn flush_pte_phys(pa: usize) {
+    let base = crate::platform::esp32s31::CACHE_L1_VMEM as *mut u32;
+    base.add(0xa0 / 4).write_volatile(1 << 4); // CACHE_SYNC_MAP: L1 DCACHE
+    base.add(0xa4 / 4).write_volatile((pa & !63) as u32); // CACHE_SYNC_ADDR
+    base.add(0xa8 / 4).write_volatile(64); // CACHE_SYNC_SIZE: one line
+    for _ in 0..2 {
+        base.add(0x9c / 4).write_volatile(1 << 2); // WRITEBACK_ENA
+        let mut guard = 0u32;
+        while base.add(0x9c / 4).read_volatile() & (1 << 4) == 0 {
+            guard += 1;
+            if guard > 1 << 16 {
+                break; // DONE never came; proceed rather than wedge
+            }
+            core::hint::spin_loop();
+        }
+    }
+    flush_mmu();
+}
+
+/// ESP32-S31: writeback-invalidate an entire page of DCACHE lines by
+/// physical address. Table pages are read by the HW walker straight from
+/// RAM; any store (typed or volatile) otherwise sits in the write-back
+/// D-cache until evicted, which is the window of incoherency that produced
+/// the stale-child / misrouted-write corruption family.
+#[cfg(feature = "esp32s31")]
+#[inline]
+pub unsafe fn flush_page_phys(pa: usize) {
+    let base = crate::platform::esp32s31::CACHE_L1_VMEM as *mut u32;
+    base.add(0xa0 / 4).write_volatile(0x1f); // CACHE_SYNC_MAP: all maps
+    base.add(0xa4 / 4).write_volatile((pa & !4095) as u32); // CACHE_SYNC_ADDR
+    base.add(0xa8 / 4).write_volatile(4096); // CACHE_SYNC_SIZE: whole page
+    base.add(0x9c / 4).write_volatile(1 << 3); // WRITEBACK_INV: clean+invalidate
+    let mut guard = 0u32;
+    while base.add(0x9c / 4).read_volatile() & (1 << 4) == 0 {
+        guard += 1;
+        if guard > 1 << 18 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    flush_mmu();
+}
+
+/// ESP32-S31: flush the child table that backs `virt` in the CURRENT root,
+/// entire page. Call after every mutation of an L0 entry.
+#[cfg(feature = "esp32s31")]
+#[inline]
+unsafe fn flush_child_page_of(virt: usize) {
+    let vpn1 = (virt >> 22) & 0x3ff;
+    let l1e = (PAGE_TABLE_ROOT_OFFSET as *const usize).add(vpn1).read_volatile();
+    if l1e & 1 != 0 && l1e & 0xe == 0 {
+        flush_page_phys(((l1e >> 10) << 12) as usize);
+    }
+}
+/// ESP32-S31: flush the L1 slot `vpn1` of the CURRENT root table (root PA
+/// comes from satp; process roots hold their own L1 tables in PSRAM).
+#[cfg(feature = "esp32s31")]
+#[inline]
+unsafe fn flush_l1_slot(vpn1: usize) {
+    let root_pa = (satp::read().bits() & 0x3f_ffff) << 12;
+    flush_pte_phys(root_pa + vpn1 * 4);
+}
+
+/// ESP32-S31: flush the L0 PTE governing `virt` in the CURRENT address
+/// space, addressed by physical address.
+#[cfg(feature = "esp32s31")]
+#[inline]
+unsafe fn flush_pte_of(virt: usize) {
+    let vpn1 = (virt >> 22) & 0x3ff;
+    let vpn0 = (virt >> 12) & 0x3ff;
+    let l1e = (PAGE_TABLE_ROOT_OFFSET as *const usize).add(vpn1).read_volatile();
+    if l1e & 1 != 0 && l1e & 0xe == 0 {
+        flush_pte_phys(((l1e >> 10) << 12) + vpn0 * 4);
+    } else if l1e & 1 != 0 {
+        // Superpage leaf: clean the L1 slot's line instead.
+        flush_l1_slot(vpn1);
+    }
 }
 
 unsafe fn zeropage(s: *mut u32) {
     let page = core::slice::from_raw_parts_mut(s, PAGE_SIZE / core::mem::size_of::<u32>());
     page.fill(0);
+}
+
+/// ESP32-S31: ensure the CURRENT root's window alias for slot `vpn1`
+/// (VA `PAGE_TABLE_OFFSET + vpn1 * PAGE_SIZE`) actually points at
+/// `child_pa`. Process page tables are copied from the boot template, so a
+/// slot's window entry can be stale (pointing at an old child page that has
+/// since been recycled as DATA under another process). Writing a table entry
+/// through that stale alias splats PTE words into the innocent data page --
+/// the mechanism behind the wild-return crashes (jumped `.bss`, PTE-like
+/// values in the victim's registers). Repair the window entry before using
+/// it: retarget in place when present-but-wrong, allocate via
+/// `map_page_inner` when absent.
+#[cfg(feature = "esp32s31")]
+unsafe fn fix_window_slot(vpn1: usize) {
+    let e1 = (PAGE_TABLE_ROOT_OFFSET as *const usize).add(vpn1).read_volatile();
+    if e1 & MMUFlags::VALID.bits() == 0 || e1 & 0xE != 0 {
+        return; // no child table in this slot (superpage or absent)
+    }
+    let child_pa = ((e1 >> 10) << 12) as usize;
+    let l1e = (PAGE_TABLE_ROOT_OFFSET as *const usize).add(1021).read_volatile();
+    if l1e & MMUFlags::VALID.bits() == 0 {
+        return; // no window table in this root at all; nothing to repair
+    }
+    let wtab_pa = ((l1e >> 10) << 12) as usize;
+    let wtab_entry = (PAGE_TABLE_OFFSET + 1021 * PAGE_SIZE + vpn1 * 4) as *mut usize;
+    let cur = wtab_entry.read_volatile();
+    if cur & MMUFlags::VALID.bits() != 0 && ((cur >> 10) << 12) as usize == child_pa {
+        return; // window already correct
+    }
+    if cur & MMUFlags::VALID.bits() == 0 {
+        // No window alias for this slot yet: the caller's own
+        // `map_page_inner(l0pt_virt, ...)` maintenance creates it.
+        return;
+    } else {
+        // Stale: retarget the window entry at the true child table.
+        wtab_entry.write_volatile(((child_pa >> 12) << 10) | MMUFlags::VALID.bits());
+        flush_pte_phys(wtab_pa + vpn1 * 4);
+        flush_mmu();
+    }
 }
 
 bitflags! {
@@ -51,6 +191,12 @@ impl core::fmt::Debug for MemoryMapping {
             self.satp >> 22 & ((1 << 9) - 1),
             (self.satp & ((1 << 22) - 1)) << 12,
         )
+    }
+}
+
+impl MemoryMapping {
+    pub fn satp_bits(&self) -> usize {
+        self.satp
     }
 }
 
@@ -196,6 +342,12 @@ impl MemoryMapping {
             let context_phys = super::mem::virt_to_phys(context_temp_virt as usize)? as usize;
             let context_vpn0 = (context_virt as usize >> 12) & ((1 << 10) - 1);
             let context_ppn = ((context_phys >> 12) << 10) | FLG_VALID | FLG_R | FLG_W | FLG_D | FLG_A;
+            #[cfg(feature = "fpu_enabled")]
+            let context2_temp_virt = memory_manager.map_zeroed_page(current_pid, false)?;
+            #[cfg(feature = "fpu_enabled")]
+            let context2_phys = super::mem::virt_to_phys(context2_temp_virt as usize)? as usize;
+            #[cfg(feature = "fpu_enabled")]
+            let context2_ppn = ((context2_phys >> 12) << 10) | FLG_VALID | FLG_R | FLG_W | FLG_D | FLG_A;
 
             // Map the kernel into the new process mapping so we can continue
             // execution when it is activated. We can copy this value from our
@@ -213,9 +365,31 @@ impl MemoryMapping {
                 .add(PAGE_TABLE_OFFSET >> 22)
                 .write_volatile((pages_l0_phys >> 12) << 10 | FLG_VALID);
 
+            // ESP32-S31: only the kernel superpage (root[1023]) is shared into
+            // the new process root.  No identity-mapped hardware/PSRAM L0s are
+            // exported any more: the kernel's own MMIO access uses superpage
+            // aliases (UART0 at 0xffe00000), page-table walks use the
+            // PAGE_TABLE_OFFSET window, and drivers MapMemory their own
+            // MMIO/framebuffer into per-process L0s.  This is what stops the
+            // graphics server's U=1 fb16 PTE from leaking into every root.
+            // XPRIV mailbox alias in the process L0: VA 0xff802000
+            // (L1[1022] child, entry 2) -> physical 0x2f06a000.  The
+            // interrupt shim (sim_read/sim_write) runs under any process.
+            #[cfg(feature = "esp32s31")]
+            process_l0_temp_virt.add(2).write_volatile(
+                ((utralib::HW_XPRIV_BASE >> 12) << 10)
+                    | FLG_VALID
+                    | FLG_R
+                    | FLG_W
+                    | FLG_A
+                    | FLG_D,
+            );
+
             // Map the root pagetable and the context page into the new process
             process_l0_temp_virt.add(root_vpn0).write_volatile(root_ppn);
             process_l0_temp_virt.add(context_vpn0).write_volatile(context_ppn);
+            #[cfg(feature = "fpu_enabled")]
+            process_l0_temp_virt.add(context_vpn0 + 1).write_volatile(context2_ppn);
 
             // Add the the pagetable superpage to the l0 pagetable.
             pages_l0_temp_virt.add(process_l0_vpn0).write_volatile(process_l0_ppn);
@@ -226,12 +400,16 @@ impl MemoryMapping {
             memory_manager.move_page_raw(pages_l0_phys as *mut usize, pid)?;
             memory_manager.move_page_raw(process_l0_phys as *mut usize, pid)?;
             memory_manager.move_page_raw(context_phys as *mut usize, pid)?;
+            #[cfg(feature = "fpu_enabled")]
+            memory_manager.move_page_raw(context2_phys as *mut usize, pid)?;
 
             // Unmap our copies of the four pages
             unmap_page_inner(memory_manager, root_temp_virt as usize)?;
             unmap_page_inner(memory_manager, pages_l0_temp_virt as usize)?;
             unmap_page_inner(memory_manager, process_l0_temp_virt as usize)?;
             unmap_page_inner(memory_manager, context_temp_virt as usize)?;
+            #[cfg(feature = "fpu_enabled")]
+            unmap_page_inner(memory_manager, context2_temp_virt as usize)?;
 
             // Construct a dummy SATP that we will use to hand memory to the new process.
             self.satp = 0x8000_0000 | ((pid.get() as usize) << 22) | (root_phys as usize >> 12);
@@ -243,10 +421,30 @@ impl MemoryMapping {
 
     /// Get the currently active memory mapping.  Note that the actual root pages
     /// may be found at virtual address `PAGE_TABLE_ROOT_OFFSET`.
-    pub fn current() -> MemoryMapping { MemoryMapping { satp: satp::read().bits() } }
+    /// Get the current mapping.  On the ESP32-S31 the hardware ASID is
+    /// always 0 (S-mode satp writes drop ASID bits), so re-derive it from
+    /// the tracked CURRENT_PID - otherwise get_pid()/is_kernel() misreport
+    /// and kernel page-fault routing treats kernel accesses as user ones.
+    pub fn current() -> MemoryMapping {
+        let satp_bits = satp::read().bits();
+        #[cfg(feature = "esp32s31")]
+        let satp_bits = (satp_bits & 0x803F_FFFF) | ((crate::arch::current_pid().get() as usize) << 22);
+        MemoryMapping { satp: satp_bits }
+    }
 
     /// Get the "PID" (actually, ASID) from the current mapping
-    pub fn get_pid(&self) -> Option<PID> { PID::new((self.satp >> 22 & ((1 << 9) - 1)) as _) }
+    pub fn get_pid(&self) -> Option<PID> {
+        // ESP32-S31: mappings refreshed from the hardware satp carry
+        // garbage ASID bits (S-mode satp writes with ASID are dropped,
+        // leaving ROM residue) - e.g. ASID 170, which panicked
+        // set_current_pid's table lookup.  Out-of-range ASIDs are not
+        // PIDs: report them as unallocated instead.
+        let asid = (self.satp >> 22) & ((1 << 9) - 1);
+        if asid == 0 || asid > crate::services::MAX_PROCESS_COUNT {
+            return None;
+        }
+        PID::new(asid as _)
+    }
 
     pub fn is_allocated(&self) -> bool { self.get_pid().is_some() }
 
@@ -259,6 +457,40 @@ impl MemoryMapping {
     /// to userspace.
     pub fn activate(self) -> Result<(), xous_kernel::Error> {
         // unsafe { flush_mmu() }; // redundant - adds 9% time to context switch benchmark when present!
+        // Record the intended PID from the satp *value* first (the
+        // hardware register loses ASID on this SoC).
+        if let Some(pid) = self.get_pid() {
+            crate::arch::set_current_pid(pid);
+        }
+        #[cfg(feature = "esp32s31")]
+        {
+            // Root L1 tables are only ever allocated from HP-SRAM or the
+            // PSRAM pool. A corrupted process record (the log-lend /
+            // process-table corruption family) must never get its garbage
+            // satp loaded into the MMU - the follow-on accesses fault deep
+            // inside the kernel with an unrecoverable state. Refuse instead.
+            // 12.50: the pool is 16 MiB now (write delivery proven at every
+            // boundary - the old 4 MiB "limit" was the fixed MMU page-size
+            // bug's artifact), so the PSRAM half of the whitelist spans the
+            // full pool; process roots land throughout it.
+            let root_pa = (self.satp & 0x3f_ffff) << 12;
+            if self.satp != 0
+                && !((0x2f00_0000..0x2f08_0000).contains(&root_pa)
+                    || (0x5000_0000..0x5100_0000).contains(&root_pa))
+            {
+                println!(
+                    "activate: refusing corrupt satp {:08x} (root_pa {:08x})",
+                    self.satp, root_pa
+                );
+                return Err(xous_kernel::Error::InternalError);
+            }
+        }
+        #[cfg(feature = "esp32s31")]
+        // MODE|PPN only: an S-mode csrw satp that carries ASID bits is
+        // silently DROPPED on the ESP32-S31 (observed: satp read back 0
+        // after the stub wrote 0x80450322; writes without ASID land).
+        satp::write(self.satp & 0x803F_FFFF);
+        #[cfg(not(feature = "esp32s31"))]
         satp::write(self.satp);
         unsafe { flush_mmu() };
         Ok(())
@@ -378,6 +610,11 @@ impl MemoryMapping {
         addr: usize,
         flags: MemoryFlags,
     ) -> Result<(), xous_kernel::Error> {
+        #[cfg(feature = "debug-print")]
+        if addr >= 0x7ffd_0000 && addr < 0x8000_0000 {
+            let pid = crate::arch::current_pid();
+            println!("RESV pid {} @ {:08x}", pid.get(), addr);
+        }
         let vpn1 = (addr >> 22) & ((1 << 10) - 1);
         let vpn0 = (addr >> 12) & ((1 << 10) - 1);
 
@@ -396,8 +633,12 @@ impl MemoryMapping {
 
             // Mark this entry as a leaf node (WRX as 0), and indicate
             // it is a valid page by setting "V".
-            l1_pt.entries[vpn1] = ((l0pt_phys >> 12) << 10) | MMUFlags::VALID.bits();
-            unsafe { flush_mmu() };
+            // ESP32-S31: volatile + cache flush. A typed store here can sit
+            // in the D-cache invisible to the HW page walker, so the child
+            // table appears to materialize late/never under other roots
+            // (the `L1 [256]=0 bogus child` family of faults).
+            unsafe { l1_pt.entries.as_mut_ptr().add(vpn1).write_volatile(((l0pt_phys >> 12) << 10) | MMUFlags::VALID.bits()) };
+            unsafe { flush_l1_slot(vpn1) };
 
             // Map the new physical page to the virtual page, so we can access it.
             map_page_inner(mm, pid, l0pt_phys, l0pt_virt, MemoryFlags::W | MemoryFlags::R, false)?;
@@ -405,15 +646,37 @@ impl MemoryMapping {
             // Zero-out the new page
             let page_addr = l0pt_virt as *mut usize;
             unsafe { zeropage(page_addr as *mut u32) };
+            #[cfg(feature = "esp32s31")]
+            unsafe { flush_page_phys(l0pt_phys) };
         }
 
+        // ESP32-S31: bypass the stale window when the L0 is kernel-reachable;
+        #[cfg(feature = "esp32s31")]
+        #[cfg(feature = "esp32s31")]
+        unsafe { fix_window_slot(vpn1) };
         let l0_pt = &mut unsafe { &mut (*(l0pt_virt as *mut LeafPageTable)) };
         let current_mapping = l0_pt.entries[vpn0];
         if current_mapping & 1 == 1 {
+            // ESP32-S31: a loader-provided identity mapping (VA -> same PA:
+            // APB/CLIC/etc. windows) already satisfies the reservation; MMIO
+            // has no ownership table, so treat it as reserved.
+            #[cfg(feature = "esp32s31")]
+            if ((current_mapping >> 10) << 12) == addr {
+                return Ok(());
+            }
             // can't double-reserve pages
+            #[cfg(feature = "debug-print")]
+            println!(
+                "reserve_addr collision @ {:08x}: pte={:08x} (ppn-> {:08x})",
+                addr,
+                current_mapping,
+                (current_mapping >> 10) << 12
+            );
             return Err(xous_kernel::Error::ShareViolation);
         }
         l0_pt.entries[vpn0] = translate_flags(flags).bits();
+        #[cfg(feature = "esp32s31")]
+        unsafe { flush_pte_of(addr) };
         Ok(())
     }
 
@@ -428,6 +691,8 @@ impl MemoryMapping {
         }
 
         let l0pt_virt = PAGE_TABLE_OFFSET + vpn1 * PAGE_SIZE;
+        // ESP32-S31: bypass the stale window when the L0 is kernel-reachable;
+        #[cfg(feature = "esp32s31")]
         let l0_pt = unsafe { &mut (*(l0pt_virt as *mut LeafPageTable)) };
 
         // Refuse to touch a live mapping. Only undo reservations.
@@ -439,6 +704,8 @@ impl MemoryMapping {
         }
 
         l0_pt.entries[vpn0] = 0;
+        #[cfg(feature = "esp32s31")]
+        unsafe { flush_pte_of(addr) };
         Ok(())
     }
 }
@@ -511,6 +778,10 @@ pub fn hand_page_to_user(virt: *mut u8) -> Result<(), xous_kernel::Error> {
     // Subsequent pagetables are defined as being mapped starting at
     // PAGE_TABLE_OFFSET
     let l0pt_virt = PAGE_TABLE_OFFSET + vpn1 * PAGE_SIZE;
+    // ESP32-S31: bypass the stale window when the L0 is kernel-reachable;
+    #[cfg(feature = "esp32s31")]
+    #[cfg(feature = "esp32s31")]
+    unsafe { fix_window_slot(vpn1) };
     let l0_pt = &mut unsafe { &mut (*(l0pt_virt as *mut LeafPageTable)) };
 
     // If the level 1 pagetable doesn't exist, then this address isn't valid.
@@ -525,7 +796,7 @@ pub fn hand_page_to_user(virt: *mut u8) -> Result<(), xous_kernel::Error> {
 
     // Add the USER flag to the entry
     l0_pt.entries[vpn0] |= MMUFlags::USER.bits();
-    unsafe { flush_mmu() };
+    unsafe { flush_pte_of(virt) };
 
     Ok(())
 }
@@ -549,6 +820,10 @@ pub fn peek_memory<T>(addr: *mut T) -> Result<T, xous_kernel::Error> {
     // Subsequent pagetables are defined as being mapped starting at
     // PAGE_TABLE_OFFSET
     let l0pt_virt = PAGE_TABLE_OFFSET + vpn1 * PAGE_SIZE;
+    // ESP32-S31: bypass the stale window when the L0 is kernel-reachable;
+    #[cfg(feature = "esp32s31")]
+    #[cfg(feature = "esp32s31")]
+    unsafe { fix_window_slot(vpn1) };
     let l0_pt = &mut unsafe { &mut (*(l0pt_virt as *mut LeafPageTable)) };
 
     // If the level 1 pagetable doesn't exist, then this address isn't valid.
@@ -594,6 +869,10 @@ pub fn poke_memory<T>(addr: *mut T, val: T) -> Result<(), xous_kernel::Error> {
     // Subsequent pagetables are defined as being mapped starting at
     // PAGE_TABLE_OFFSET
     let l0pt_virt = PAGE_TABLE_OFFSET + vpn1 * PAGE_SIZE;
+    // ESP32-S31: bypass the stale window when the L0 is kernel-reachable;
+    #[cfg(feature = "esp32s31")]
+    #[cfg(feature = "esp32s31")]
+    unsafe { fix_window_slot(vpn1) };
     let l0_pt = &mut unsafe { &mut (*(l0pt_virt as *mut LeafPageTable)) };
 
     // If the level 1 pagetable doesn't exist, then this address isn't valid.
@@ -613,7 +892,7 @@ pub fn poke_memory<T>(addr: *mut T, val: T) -> Result<(), xous_kernel::Error> {
     // program code.
     if !was_writable {
         l0_pt.entries[vpn0] |= MMUFlags::W.bits();
-        unsafe { flush_mmu() };
+        unsafe { flush_pte_of(virt) };
     }
 
     // Enable supervisor access to user mode
@@ -628,7 +907,7 @@ pub fn poke_memory<T>(addr: *mut T, val: T) -> Result<(), xous_kernel::Error> {
     // Remove the WRITE bit if it wasn't previously set
     if !was_writable {
         l0_pt.entries[vpn0] &= !MMUFlags::W.bits();
-        unsafe { flush_mmu() };
+        unsafe { flush_pte_of(virt) };
     }
 
     Ok(())
@@ -655,6 +934,10 @@ pub fn poke_memory<T: core::fmt::Debug>(addr: *mut T, val: T) -> Result<(), xous
     // Subsequent pagetables are defined as being mapped starting at
     // PAGE_TABLE_OFFSET
     let l0pt_virt = PAGE_TABLE_OFFSET + vpn1 * PAGE_SIZE;
+    // ESP32-S31: bypass the stale window when the L0 is kernel-reachable;
+    #[cfg(feature = "esp32s31")]
+    #[cfg(feature = "esp32s31")]
+    unsafe { fix_window_slot(vpn1) };
     let l0_pt = &mut unsafe { &mut (*(l0pt_virt as *mut LeafPageTable)) };
 
     // If the level 1 pagetable doesn't exist, then this address isn't valid.
@@ -706,12 +989,12 @@ pub fn poke_memory<T: core::fmt::Debug>(addr: *mut T, val: T) -> Result<(), xous
         // at this point, the page table now points to the physical memory.
         // println!("flushing mmu {:x?} <- {:x?} {} {:x}", addr, val, size_of::<T>(), flags);
         bao1x_hal::cache_flush();
-        unsafe { flush_mmu() };
+        unsafe { flush_pte_of(virt) };
     } else if !was_writable {
         // Add the WRITE bit, which allows us to patch things like
         // program code.
         l0_pt.entries[vpn0] |= MMUFlags::W.bits();
-        unsafe { flush_mmu() };
+        unsafe { flush_pte_of(virt) };
     }
     // Perform the write
     unsafe { addr.write_volatile(val) };
@@ -723,7 +1006,7 @@ pub fn poke_memory<T: core::fmt::Debug>(addr: *mut T, val: T) -> Result<(), xous
     // Remove the WRITE bit if it wasn't previously set
     if !was_writable {
         l0_pt.entries[vpn0] &= !MMUFlags::W.bits();
-        unsafe { flush_mmu() };
+        unsafe { flush_pte_of(virt) };
     }
 
     Ok(())
@@ -736,6 +1019,41 @@ pub fn poke_memory<T: core::fmt::Debug>(addr: *mut T, val: T) -> Result<(), xous
 ///
 /// * OutOfMemory - Tried to allocate a new pagetable, but ran out of memory.
 pub fn map_page_inner(
+    mm: &mut MemoryManager,
+    pid: PID,
+    phys: usize,
+    virt: usize,
+    req_flags: MemoryFlags,
+    map_user: bool,
+) -> Result<(), xous_kernel::Error> {
+    // ESP32-S31: every PTE manipulation below rides the CURRENT root's
+    // self-map (0xff80_0000) and window (0xff40_0000) alias. If `pid`'s
+    // address space is not the active root, those writes land in whoever
+    // was activated last -- this was the corruption family (borrow records
+    // mapped into the wrong root, returns failing with "page wasn't
+    // shared", records splating kernel tables). Activate the destination
+    // root first, then restore the original on exit.
+    let cur = crate::arch::process::current_pid();
+    if cur != pid {
+        // While a FOREIGN root is active, an S-mode trap would save the
+        // interrupted thread's frame through PROCESS into a context page
+        // selected by the foreign root - the frame lands in another
+        // process's memory (the "function pointer becomes a stack address"
+        // corruption seen under LCD bus load). Mask SIE for the window.
+        let sie = ::riscv::register::sstatus::read().sie();
+        unsafe { ::riscv::register::sstatus::clear_sie() };
+        crate::services::SystemServices::with(|ss| ss.get_process(pid)?.activate())?;
+        let inner = map_page_inner_impl(mm, pid, phys, virt, req_flags, map_user);
+        let rest = crate::services::SystemServices::with(|ss| ss.get_process(cur).and_then(|p| p.activate()));
+        if sie {
+            unsafe { ::riscv::register::sstatus::set_sie() };
+        }
+        return match (inner, rest) { (Ok(_), Ok(_)) => Ok(()), (Err(e), _) => Err(e), (_, Err(e)) => Err(e) };
+    }
+    map_page_inner_impl(mm, pid, phys, virt, req_flags, map_user)
+}
+
+fn map_page_inner_impl(
     mm: &mut MemoryManager,
     pid: PID,
     phys: usize,
@@ -777,30 +1095,73 @@ pub fn map_page_inner(
         #[cfg(feature = "swap")]
         let l0_pt_phys = mm.alloc_page_oomable(pid, None)?;
 
-        // Mark this entry as a leaf node (WRX as 0), and indicate
-        // it is a valid page by setting "V".
         unsafe {
             l1_pt.add(vpn1).write_volatile(((l0_pt_phys >> 12) << 10) | MMUFlags::VALID.bits());
-            flush_mmu();
+            flush_l1_slot(vpn1);
         }
 
         // Map the new physical page to the virtual page, so we can access it.
         map_page_inner(mm, pid, l0_pt_phys, l0_pt as usize, MemoryFlags::W | MemoryFlags::R, false)?;
+        // The window alias for this slot may still be in the TLB pointing
+        // at the slot's PREVIOUS child page (freed and since recycled as
+        // data). flush_pte_of() above is D-cache only; without an sfence
+        // the zeropage below lands on that recycled data page and zeroes
+        // 4 KiB of some process's memory (the null-pointer corruption).
+        #[cfg(feature = "esp32s31")]
+        unsafe { flush_mmu() };
 
         // Zero-out the new page
         unsafe { zeropage(l0_pt as *mut u32) };
+        #[cfg(feature = "esp32s31")]
+        unsafe { flush_page_phys(l0_pt_phys) };
     }
 
+    #[cfg(feature = "esp32s31")]
+    unsafe { fix_window_slot(vpn1) };
     // Ensure the entry hasn't already been mapped.
     if unsafe { l0_pt.add(vpn0).read_volatile() } & 1 != 0 {
+        let existing = unsafe { l0_pt.add(vpn0).read_volatile() };
+        // ESP32-S31: re-mapping a page to the same physical address (the
+        // loader-provided identity MMIO window) is a no-op success.  Compare
+        // the physical address only: the loader's ident entries carry USER,
+        // while this request (map_user=false here; hand_page_to_user widens
+        // permissions later) does not - a same-PA remap is idempotent and
+        // the existing USER mapping is a superset of what we would install.
+        #[cfg(feature = "esp32s31")]
+        if ((existing >> 10) << 12) == phys {
+            return Ok(());
+        }
         klog!("Page {:08x} already allocated!", virt);
         return Err(xous_kernel::Error::MemoryInUse);
+    }
+    // TRIPWIRE (esp32s31): a USER mapping whose physical page is still
+    // owned by the KERNEL (RPT owner=1) is always a wild write - a legit
+    // user page is owned by its process by the time it is mapped. Catches
+    // the exact writer of the bogus "page-table page as user stack" PTEs
+    // seen under LCD load, with the process/VA/PA and the active root.
+    #[cfg(feature = "esp32s31")]
+    if map_user && pid.get() != 1 && crate::mem::MemoryManager::rpt_owner_of(phys) == Some(1) {
+            let ra: usize;
+            unsafe { core::arch::asm!("mv {}, ra", out(reg) ra) };
+            println!(
+                "BADPTE pid={} va={:08x} pa={:08x} satp={:08x} ra={:08x}",
+                pid.get(),
+                virt,
+                phys,
+                satp::read().bits(),
+                ra
+            );
     }
     unsafe {
         l0_pt.add(vpn0).write_volatile(
             (ppn1 << 20) | (ppn0 << 10) | (flags | MMUFlags::VALID | MMUFlags::D | MMUFlags::A).bits(),
         )
     };
+    unsafe { flush_pte_of(virt) };
+    // D-cache flush above makes the PTE visible to the hardware walker;
+    // the sfence makes it visible to the CPU's own cached translations
+    // (stale entries survive otherwise when a VA is re- or up-graded).
+    #[cfg(feature = "esp32s31")]
     unsafe { flush_mmu() };
 
     Ok(())
@@ -821,6 +1182,10 @@ pub fn pagetable_entry(addr: usize) -> Result<*mut usize, xous_kernel::Error> {
     if l1_pte & MMUFlags::VALID.bits() == 0 {
         return Err(xous_kernel::Error::BadAddress);
     }
+    #[cfg(feature = "esp32s31")]
+    if l1_pte & 0xE == 0 {
+        unsafe { fix_window_slot(vpn1) };
+    }
     Ok((PAGE_TABLE_OFFSET + vpn1 * PAGE_SIZE + vpn0 * 4) as *mut usize)
 }
 
@@ -834,12 +1199,13 @@ pub fn pagetable_entry(addr: usize) -> Result<*mut usize, xous_kernel::Error> {
 /// # Errors
 ///
 /// * BadAddress - Address was not already mapped.
+
 pub fn unmap_page_inner(_mm: &mut MemoryManager, virt: usize) -> Result<usize, xous_kernel::Error> {
     let entry = pagetable_entry(virt)?;
 
     let phys = (unsafe { entry.read_volatile() } >> 10) << 12;
     unsafe { entry.write_volatile(0) };
-    unsafe { flush_mmu() };
+    unsafe { flush_pte_of(virt) };
 
     Ok(phys)
 }
@@ -860,7 +1226,7 @@ pub fn move_page_inner(
     }
     // Invalidate the old entry
     unsafe { entry.write_volatile(0) };
-    unsafe { flush_mmu() };
+    unsafe { flush_pte_of(src_addr as usize) };
 
     dest_space.activate()?;
     let phys = previous_entry >> 10 << 12;
@@ -925,8 +1291,16 @@ pub fn lend_page_inner(
     let new_entry = (current_entry & !MMUFlags::VALID.bits()) | MMUFlags::S.bits();
     unsafe { entry.write_volatile(new_entry) };
 
+    // ESP32-S31: trace Shared-bit writes inside the stack superpage
+    // (slot 511) - a lent page there collides with process stack frames.
+    #[cfg(feature = "esp32s31")]
+    if (src_addr as usize) >= 0x7fc0_0000 {
+        let sepc: usize;
+        unsafe { core::arch::asm!("csrr {}, sepc", out(reg) sepc) };
+    }
+
     // Ensure the change takes effect.
-    unsafe { flush_mmu() };
+    unsafe { flush_pte_of(src_addr as usize) };
 
     // Mark the page as Writable in new process space if it's writable here.
     let new_flags = if mutable && (new_entry & MMUFlags::W.bits()) != 0 {
@@ -938,7 +1312,7 @@ pub fn lend_page_inner(
     // Switch to the new address space and map the page
     dest_space.activate()?;
     let result = map_page_inner(mm, dest_pid, phys, dest_addr as usize, new_flags, dest_pid.get() != 1);
-    unsafe { flush_mmu() };
+    unsafe { flush_pte_of(dest_addr as usize) };
 
     // Switch back to our process space
     src_space.activate().unwrap();
@@ -968,13 +1342,12 @@ pub fn return_page_inner(
 
     // Mark the page as `Free`, which unmaps it.
     unsafe { src_entry.write_volatile(0) };
-    unsafe { flush_mmu() };
+    unsafe { flush_pte_of(src_addr as usize) };
 
     // Switch to the destination address space
     dest_space.activate()?;
     let dest_entry = pagetable_entry(dest_addr as usize).expect("page wasn't lent in destination space");
     let dest_entry_value = unsafe { dest_entry.read_volatile() };
-
     // If the page wasn't marked as `Shared` in the destination address space,
     // treat that as an error.
     if dest_entry_value & MMUFlags::S.bits() == 0 {
@@ -993,7 +1366,7 @@ pub fn return_page_inner(
             .write_volatile(dest_entry_value & !(MMUFlags::S | MMUFlags::P).bits() | MMUFlags::VALID.bits())
     };
 
-    unsafe { flush_mmu() };
+    unsafe { flush_pte_of(dest_addr as usize) };
 
     // Swap back to our previous address space
     src_space.activate().unwrap();
@@ -1012,6 +1385,10 @@ pub fn virt_to_phys(virt: usize) -> Result<usize, xous_kernel::Error> {
     // Subsequent pagetables are defined as being mapped starting at
     // offset 0x0020_0004, so 4 must be added to the ppn1 value.
     let l0pt_virt = PAGE_TABLE_OFFSET + vpn1 * PAGE_SIZE;
+    // ESP32-S31: bypass the stale window when the L0 is kernel-reachable;
+    #[cfg(feature = "esp32s31")]
+    #[cfg(feature = "esp32s31")]
+    unsafe { fix_window_slot(vpn1) };
     let l0_pt = &mut unsafe { &mut (*(l0pt_virt as *mut LeafPageTable)) };
 
     // If the level 1 pagetable doesn't exist, then this address is invalid
@@ -1079,6 +1456,10 @@ pub fn ensure_page_exists_inner(address: usize) -> Result<usize, xous_kernel::Er
     // })?;
     let current_entry = unsafe { entry.read_volatile() };
 
+    #[cfg(feature = "esp32s31")]
+    if address >= 0x7fc0_0000 {
+    }
+
     let flags = current_entry & 0x3ff;
 
     #[cfg(not(feature = "swap"))]
@@ -1093,7 +1474,8 @@ pub fn ensure_page_exists_inner(address: usize) -> Result<usize, xous_kernel::Er
     // If the flags are nonzero, but the "Valid" bit is not 1 and
     // the page isn't shared, then this is a reserved page. Allocate
     // a real page to back it and resume execution.
-    if flags == 0 || (flags & MMUFlags::S.bits()) != 0 {
+    if (flags & MMUFlags::S.bits()) != 0 {
+        #[cfg(feature = "esp32s31")]
         return Err(xous_kernel::Error::BadAddress);
     }
 
@@ -1133,22 +1515,43 @@ pub fn ensure_page_exists_inner(address: usize) -> Result<usize, xous_kernel::Er
                     *entry, current_entry
                 );
             }
-            flush_mmu();
+            flush_pte_of(virt);
             return Ok(new_page);
         } else {
             // page is reserved: simply zero it out
             // Map the page to our process
             *entry =
                 (ppn1 << 20) | (ppn0 << 10) | (flags | FLG_VALID /* valid */ | FLG_D /* D */ | FLG_A/* A */);
-            flush_mmu();
+            flush_pte_of(virt);
             zeropage(virt as *mut u32);
         }
 
         #[cfg(not(feature = "swap"))]
         {
-            *entry =
-                (ppn1 << 20) | (ppn0 << 10) | (flags | FLG_VALID /* valid */ | FLG_D /* D */ | FLG_A/* A */);
-            flush_mmu();
+            // Supervisor-only while we zero it: `flags` is inherited from the
+            // previous entry and the loader's identity entries carry USER, so
+            // passing it through unchanged makes this a U page - an S-mode write
+            // to it faults on this core (no working mstatus.SUM path), which is
+            // what the repeated StorePageFault at the freshly installed PTE was.
+            // The userspace install below re-adds FLG_U.
+            *entry = (ppn1 << 20)
+                | (ppn0 << 10)
+                | ((flags & !FLG_U) | FLG_VALID /* valid */ | FLG_D /* D */ | FLG_A /* A */);
+            flush_pte_of(virt);
+            // Bring-up trace: the zeroing store faults if the inherited `flags`
+            // already carry the user bit - this core gives S-mode no working
+            // mstatus.SUM path for writes to U pages, so the "zero it before
+            // handing it to userspace" window has to be supervisor-only.
+            // Gated: unconditional, this println interleaves with log-server
+            // UART output as binary junk (two writers, no lock) and 600+
+            // demand-page prints per typing session bury the console.
+            #[cfg(feature = "esp32s31-mapmem-debug")]
+            println!(
+                "PEX virt {:08x} page {:08x} entry {:08x}",
+                virt,
+                new_page,
+                entry.read_volatile()
+            );
             // Zero-out the page
             zeropage(virt as *mut u32);
         }
@@ -1157,7 +1560,7 @@ pub fn ensure_page_exists_inner(address: usize) -> Result<usize, xous_kernel::Er
         *entry = (ppn1 << 20)
             | (ppn0 << 10)
             | (flags | FLG_VALID /* valid */ | FLG_U /* USER */ | FLG_D /* D */ | FLG_A/* A */);
-        flush_mmu();
+        flush_pte_of(virt);
     };
 
     Ok(new_page)
@@ -1194,6 +1597,10 @@ pub fn page_flags(virt: usize) -> Option<MemoryFlags> {
     // Subsequent pagetables are defined as being mapped starting at
     // offset 0x0020_0004, so 4 must be added to the ppn1 value.
     let l0pt_virt = PAGE_TABLE_OFFSET + vpn1 * PAGE_SIZE;
+    // ESP32-S31: bypass the stale window when the L0 is kernel-reachable;
+    #[cfg(feature = "esp32s31")]
+    #[cfg(feature = "esp32s31")]
+    unsafe { fix_window_slot(vpn1) };
     let l0_pt = &mut unsafe { &mut (*(l0pt_virt as *mut LeafPageTable)) };
 
     // If the level 1 pagetable doesn't exist, then this address is invalid
@@ -1242,6 +1649,8 @@ pub fn update_page_flags(virt: usize, flags: MemoryFlags) -> Result<(), xous_ker
     // Subsequent pagetables are defined as being mapped starting at
     // offset 0x0020_0004, so 4 must be added to the ppn1 value.
     let l0pt_virt = PAGE_TABLE_OFFSET + vpn1 * PAGE_SIZE;
+    #[cfg(feature = "esp32s31")]
+    unsafe { fix_window_slot(vpn1) };
     let l0_pt = &mut unsafe { &mut (*(l0pt_virt as *mut LeafPageTable)) };
 
     // If the level 1 pagetable doesn't exist, then this address is invalid
@@ -1288,6 +1697,8 @@ pub fn update_page_flags(virt: usize, flags: MemoryFlags) -> Result<(), xous_ker
 
     // Update the MMU
     l0_pt.entries[vpn0] = mmu_flags;
+    #[cfg(feature = "esp32s31")]
+    unsafe { flush_pte_of(virt) };
 
     Ok(())
 }

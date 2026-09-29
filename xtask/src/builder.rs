@@ -1,5 +1,6 @@
 use std::fs::OpenOptions;
 use std::{
+    convert::TryInto,
     env,
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -83,6 +84,73 @@ impl CrateSpec {
             _ => None,
         }
     }
+}
+
+fn patch_esp32s31_rom_calls(path: &Path) -> Result<usize, DynError> {
+    fn u16_at(bytes: &[u8], offset: usize) -> usize {
+        u16::from_le_bytes([bytes[offset], bytes[offset + 1]]) as usize
+    }
+    fn u32_at(bytes: &[u8], offset: usize) -> u32 {
+        u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+    }
+
+    let mut bytes = std::fs::read(path)?;
+    assert_eq!(&bytes[..4], b"\x7fELF");
+    assert_eq!(bytes[4], 1, "ESP32-S31 services must be ELF32");
+    let shoff = u32_at(&bytes, 32) as usize;
+    let shentsize = u16_at(&bytes, 46);
+    let shnum = u16_at(&bytes, 48);
+    let mut patched = 0;
+
+    for section in 0..shnum {
+        let sh = shoff + section * shentsize;
+        if u32_at(&bytes, sh + 8) & 0x4 == 0 {
+            continue;
+        }
+        let address = u32_at(&bytes, sh + 12) as u64;
+        let start = u32_at(&bytes, sh + 16) as usize;
+        let size = u32_at(&bytes, sh + 20) as usize;
+        if size < 8 {
+            continue;
+        }
+        for offset in (start..start + size - 7).step_by(2) {
+            let auipc = u32_at(&bytes, offset);
+            let jalr = u32_at(&bytes, offset + 4);
+            let opcode = jalr & 0x7f;
+            if auipc & 0x7f != 0x17 || (opcode != 0x67 && opcode != 0x03) || (opcode == 0x67 && jalr & 0x7000 != 0) {
+                continue;
+            }
+            if (jalr >> 15) & 0x1f != (auipc >> 7) & 0x1f {
+                continue;
+            }
+            let pc = address + (offset - start) as u64;
+            let absolute = (auipc & 0xfffff000) as i32 as i64 + ((jalr as i32) >> 20) as i64;
+            let relative = pc as i64 + absolute;
+            let target = if (0x2f800000..0x2f802000).contains(&absolute) {
+                absolute
+            } else if (0x2f800000..0x2f802000).contains(&relative) {
+                relative
+            } else {
+                continue;
+            };
+            let target = target as u32;
+            let high = target.wrapping_add(0x800) & 0xfffff000;
+            let low = target.wrapping_sub(high) & 0xfff;
+            // The ROM table uses absolute addresses. Xous relocates service text,
+            // so a PC-relative call resolved by the linker would call the wrong
+            // physical address. Keep the register operands, but load the absolute
+            // target with LUI instead of deriving it from AUIPC.
+            let lui = high | (auipc & 0xf80) | 0x37;
+            let absolute_jalr = (jalr & 0x000f_ffff) | (low << 20);
+            bytes[offset..offset + 4].copy_from_slice(&lui.to_le_bytes());
+            bytes[offset + 4..offset + 8].copy_from_slice(&absolute_jalr.to_le_bytes());
+            patched += 1;
+        }
+    }
+    if patched != 0 {
+        std::fs::write(path, bytes)?;
+    }
+    Ok(patched)
 }
 
 /// Detects a pattern of "crate~region", as in "vault2~swap" to specify where
@@ -463,6 +531,18 @@ impl Builder {
         self.target_kernel = Some(crate::TARGET_TRIPLE_RISCV32_KERNEL.to_string());
         self.stream = BuildStream::Release;
         self.utra_target = "bao1x".to_string();
+        self.run_svd2repl = false;
+        self.loader = CrateSpec::Local("loader".to_string(), LoaderRegion::Ram);
+        self.kernel = CrateSpec::Local("xous-kernel".to_string(), LoaderRegion::Ram);
+        self
+    }
+
+    /// Configure for the Espressif ESP32-S31 (Korvo-1 dev board)
+    pub fn target_esp32s31(&mut self) -> &mut Builder {
+        self.target = Some(crate::TARGET_TRIPLE_RISCV32.to_string());
+        self.target_kernel = Some(crate::TARGET_TRIPLE_RISCV32_KERNEL.to_string());
+        self.stream = BuildStream::Release;
+        self.utra_target = "esp32s31".to_string();
         self.run_svd2repl = false;
         self.loader = CrateSpec::Local("loader".to_string(), LoaderRegion::Ram);
         self.kernel = CrateSpec::Local("xous-kernel".to_string(), LoaderRegion::Ram);
@@ -891,6 +971,13 @@ impl Builder {
         } else if self.utra_target.contains("hosted-baosec") {
             self.features.push("hosted-baosec".into());
             self.kernel_features.push("hosted".into());
+        } else if self.utra_target.contains("esp32s31") {
+            self.features.push("esp32s31".into());
+            self.features.push(format!("utralib/{}", &self.utra_target));
+            self.kernel_features.push("esp32s31".into());
+            self.kernel_features.push(format!("utralib/{}", &self.utra_target));
+            self.loader_features.push("esp32s31".into());
+            self.loader_features.push(format!("utralib/{}", &self.utra_target));
         } else if self.utra_target.contains("artybio") {
             self.loader_features.push("artybio".into());
             self.loader_features.push(format!("utralib/{}", &self.utra_target));
@@ -932,6 +1019,15 @@ impl Builder {
                 false,
             )?
         };
+
+        if self.utra_target == "esp32s31" {
+            for path in &services_path {
+                if Path::new(path).file_name().map(|name| name == "net").unwrap_or(false) {
+                    let patched = patch_esp32s31_rom_calls(Path::new(path))?;
+                    println!("Patched {} absolute ESP32-S31 ROM calls in net", patched);
+                }
+            }
+        }
 
         // ------ either stop here, create an image, or launch hosted mode ------
         if self.no_image {
@@ -1431,6 +1527,8 @@ impl Builder {
             args.push("atsama5d2");
         } else if self.utra_target.contains("bao1x") {
             args.push("bao1x")
+        } else if self.utra_target.contains("esp32s31") {
+            args.push("esp32s31")
         }
         args.push("--");
 

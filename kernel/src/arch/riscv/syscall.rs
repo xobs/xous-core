@@ -6,7 +6,7 @@ use riscv::register::{sepc, sstatus};
 use crate::services::Thread;
 
 extern "C" {
-    fn _xous_resume_context(regs: *const usize) -> !;
+    fn _xous_resume_context(regs: *const usize, atomic: bool) -> !;
 }
 
 pub fn invoke(thread: &mut Thread, supervisor: bool, pc: usize, sp: usize, ret_addr: usize, args: &[usize]) {
@@ -29,10 +29,33 @@ fn set_supervisor(supervisor: bool) {
 }
 
 pub fn resume(supervisor: bool, thread: &Thread) -> ! {
+    #[cfg(feature = "esp32s31")]
+    if thread.sepc < 0x1000 {
+        // Raw-UART mark for a resume that targets the null hole: 'R', then the
+        // current pid, the tid, and the three low hex digits of the sepc being
+        // installed. Raw `early_putc` is used deliberately: kernel `println!`
+        // output is unreliable this early (see platform/esp32s31/uart.rs).
+        let hx = |n: usize| -> u8 {
+            if n < 10 {
+                b'0' + n as u8
+            } else {
+                b'a' + (n & 0xf) as u8
+            }
+        };
+        crate::platform::esp32s31::uart::early_puts(b"<<");
+        crate::platform::esp32s31::uart::early_putc(hx(crate::arch::current_pid().get() as usize));
+        crate::platform::esp32s31::uart::early_putc(hx(crate::arch::process::current_tid() as usize));
+        crate::platform::esp32s31::uart::early_putc(hx((thread.sepc >> 8) & 0xf));
+        crate::platform::esp32s31::uart::early_putc(hx((thread.sepc >> 4) & 0xf));
+        crate::platform::esp32s31::uart::early_putc(hx(thread.sepc));
+    }
     sepc::write(thread.sepc);
 
-    // Return to the appropriate CPU mode
-    set_supervisor(supervisor);
+    // Return to the appropriate CPU mode. A swap-parked thread's sepc is
+    // the KERNEL's swap-return address (kernel text window), not a user
+    // PC, so resume those frames in supervisor mode (IPF at 0xffd0_xxxx
+    // otherwise, when the user root fetches kernel text in user mode).
+    set_supervisor(supervisor || thread.sepc >= 0xff00_0000);
     #[cfg(feature = "debug-print")]
     println!(
         "Switching to PID {}, SP: {:08x}, PC: {:08x}",
@@ -40,5 +63,9 @@ pub fn resume(supervisor: bool, thread: &Thread) -> ! {
         thread.registers[1],
         thread.sepc,
     );
-    unsafe { _xous_resume_context(thread.registers.as_ptr()) };
+    #[cfg(feature = "esp32s31")]
+    let rearm = crate::arch::irq::can_rearm();
+    #[cfg(not(feature = "esp32s31"))]
+    let rearm = false;
+    unsafe { _xous_resume_context(thread.registers.as_ptr(), rearm) };
 }

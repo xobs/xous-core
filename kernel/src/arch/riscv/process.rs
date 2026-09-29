@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use core::mem;
-static mut PROCESS: *mut ProcessImpl = 0xff80_1000 as *mut ProcessImpl;
+use crate::arch::mem::THREAD_CONTEXT_AREA;
+static mut PROCESS: *mut ProcessImpl = THREAD_CONTEXT_AREA as *mut ProcessImpl;
 pub const MAX_THREAD: TID = 31;
 pub const EXCEPTION_TID: TID = 1;
 pub const INITIAL_TID: TID = 2;
@@ -56,9 +57,8 @@ const IRQ_TID_SENTINAL: TID = 255;
 // |        1        |        1        |        2        |
 // |        2        |        2        |        3        |
 
-// ProcessImpl occupies a multiple of pages mapped to virtual address `0xff80_1000`.
-// Each thread is 128 bytes (32 4-byte registers). The first "thread" does not exist,
-// and instead is any bookkeeping information related to the process.
+// ProcessImpl occupies one page at THREAD_CONTEXT_AREA, or two pages with
+// fpu_enabled. Threads are 128 bytes, growing to 256 bytes when FPU state is saved.
 #[derive(Debug, Copy, Clone)]
 #[repr(C)]
 struct ProcessImpl {
@@ -83,20 +83,31 @@ struct ProcessImpl {
     /// target process, and know which threads are ready to
     /// receive messages.
     threads: [Thread; MAX_THREAD],
+
+    #[cfg(feature = "fpu_enabled")]
+    _context_padding: [u32; 32],
 }
 
 /// Compile-time assertion that the procesor-specific Process implementation
 /// is a multiple of the page size.
 fn _assert_processimpl_is_page_sized() {
+    let process = ProcessImpl {
+        scratch: 0,
+        hardware_thread: 0,
+        inner: Default::default(),
+        last_tid_allocated: 0,
+        _padding: [0; 13],
+        threads: [Default::default(); MAX_THREAD],
+        #[cfg(feature = "fpu_enabled")]
+        _context_padding: [0; 32],
+    };
+    #[cfg(feature = "fpu_enabled")]
     unsafe {
-        mem::transmute::<ProcessImpl, [u8; xous_kernel::arch::PAGE_SIZE]>(ProcessImpl {
-            scratch: 0,
-            hardware_thread: 0,
-            inner: Default::default(),
-            last_tid_allocated: 0,
-            _padding: [0; 13],
-            threads: [Default::default(); MAX_THREAD],
-        });
+        mem::transmute::<ProcessImpl, [u8; 2 * xous_kernel::arch::PAGE_SIZE]>(process);
+    }
+    #[cfg(not(feature = "fpu_enabled"))]
+    unsafe {
+        mem::transmute::<ProcessImpl, [u8; xous_kernel::arch::PAGE_SIZE]>(process);
     }
 }
 
@@ -161,12 +172,28 @@ pub struct Thread {
     /// to prevent that instruction from getting executed again. If this is 0,
     /// then this thread is not valid.
     pub sepc: usize,
+
+    /// Single-precision floating-point registers.
+    #[cfg(feature = "fpu_enabled")]
+    pub fregisters: [u32; 32],
 }
 
 impl Process {
     pub fn current() -> Process {
         let pid = unsafe { PROCESS_TABLE.current };
+        // ESP32-S31: S-mode satp writes silently drop the ASID field (the
+        // handoff stub writes MODE|PPN only), so satp always reads ASID 0.
+        // Re-derive from the software-tracked current PID, exactly like
+        // MemoryMapping::current() does for the same reason.
+        #[cfg(feature = "esp32s31")]
+        // satp carries no ASID on this SoC, so `hardware_pid` is just the
+        // same software mirror re-read: two reads race with IRQ process
+        // switches (spurious assert trips mid-syscall). One read, no
+        // comparison on s31.
+        let hardware_pid = pid.get() as usize;
+        #[cfg(not(feature = "esp32s31"))]
         let hardware_pid = (riscv::register::satp::read().bits() >> 22) & ((1 << 9) - 1);
+        #[cfg(not(feature = "esp32s31"))]
         assert_eq!((pid.get() as usize), hardware_pid);
         Process { pid }
     }
@@ -212,12 +239,12 @@ impl Process {
     pub fn current_thread_mut(&mut self) -> &mut Thread {
         let process = unsafe { &mut *PROCESS };
         assert!(process.hardware_thread != 0, "thread number was 0");
-        &mut process.threads[process.hardware_thread - 1]
+        &mut process.threads[sane_hwthread(process.hardware_thread)]
     }
 
     pub fn current_thread(&self) -> &Thread {
         let process = unsafe { &mut *PROCESS };
-        &mut process.threads[process.hardware_thread - 1]
+        &mut process.threads[sane_hwthread(process.hardware_thread)]
         // self.thread(process.hardware_thread - 1)
     }
 
@@ -237,6 +264,12 @@ impl Process {
         let tid = fixup_irq(tid);
         klog!("Switching to thread {}", tid);
         assert!(tid < process.threads.len(), "attempt to switch to an invalid thread {}", tid);
+        // Never establish a slot whose sepc is zero: resuming it would branch
+        // through the syscall shim to address 4. IRQ and exception contexts are
+        // populated by their trap paths instead.
+        if tid != IRQ_TID && tid != EXCEPTION_TID && process.threads[tid].sepc == 0 {
+            return Err(xous_kernel::Error::ThreadNotAvailable);
+        }
         process.hardware_thread = tid + 1;
         Ok(())
     }
@@ -319,7 +352,7 @@ impl Process {
         assert_eq!(pid, crate::arch::current_pid(), "hardware pid does not match setup pid");
         assert!(tid != IRQ_TID, "tried to init using the irq thread");
         assert!(
-            mem::size_of::<ProcessImpl>() == PAGE_SIZE,
+            mem::size_of::<ProcessImpl>() == if cfg!(feature = "esp32s31") { 2 * PAGE_SIZE } else { PAGE_SIZE },
             "Process size is {}, not PAGE_SIZE ({}) (Thread size: {}, array: {}, Inner: {})",
             mem::size_of::<ProcessImpl>(),
             PAGE_SIZE,
@@ -347,19 +380,33 @@ impl Process {
         // interrupt handler functions.
         process.hardware_thread = tid + 1;
 
-        // Reset the thread state, since it's possibly uninitialized memory
-        for thread in process.threads.iter_mut() {
-            *thread = Default::default();
+        // Reset the thread state, since it's possibly uninitialized memory -
+        // except for PID 1, whose primary slot holds the kernel's own live boot
+        // frame (see the note below on the entry-point seeding).
+        if pid.get() != 1 {
+            for thread in process.threads.iter_mut() {
+                *thread = Default::default();
+            }
         }
 
         let thread = &mut process.threads[tid];
 
-        thread.sepc = thread_init.call as usize;
-        thread.registers[1] = thread_init.stack.as_ptr() as usize + thread_init.stack.len();
-        thread.registers[9] = thread_init.arg1;
-        thread.registers[10] = thread_init.arg2;
-        thread.registers[11] = thread_init.arg3;
-        thread.registers[12] = thread_init.arg4;
+        // ESP32-S31: PID 1's primary thread IS the running kernel. Its slot
+        // already holds the kernel's live boot frame, saved by the trap prologue
+        // (`sw t0, 31*REGBYTES(sp)` at 0xffd00990), and `ThreadInit::default()`
+        // carries a bogus entry point and stack (services.rs: "a bogus sp and
+        // pc"). Seeding from that overwrites the frame the kernel resumes into:
+        // a hardware watchpoint on the slot's `sepc` field (0xff8011fc) shows
+        // this store landing before the first trap save. `sepc == 0` plus the
+        // syscall arm's `sepc += 4` is the branch to 0x4 that ended every boot.
+        if pid.get() != 1 {
+            thread.sepc = thread_init.call as usize;
+            thread.registers[1] = thread_init.stack.as_ptr() as usize + thread_init.stack.len();
+            thread.registers[9] = thread_init.arg1;
+            thread.registers[10] = thread_init.arg2;
+            thread.registers[11] = thread_init.arg3;
+            thread.registers[12] = thread_init.arg4;
+        }
 
         klog!("thread_init: {:x?}  thread: {:x?}", thread_init, thread);
 
@@ -618,4 +665,48 @@ pub fn set_current_pid(pid: PID) {
 
 pub fn current_pid() -> PID { unsafe { PROCESS_TABLE.current } }
 
-pub fn current_tid() -> TID { unsafe { ((*PROCESS).hardware_thread) - 1 } }
+pub fn current_tid() -> TID { unsafe { sane_hwthread((*PROCESS).hardware_thread) } }
+
+/// ESP32-S31: hardware_thread occasionally reads back as garbage
+/// (-1/0/oversize) mid-switch on this port, and indexing the 31-entry
+/// thread table with it panicked the whole kernel (process.rs:222).
+/// Clamp to the ISR context (slot 0) and leave a console trace so the
+/// underlying corruption stays visible.
+#[cfg(feature = "esp32s31")]
+#[inline]
+fn sane_hwthread(hw: usize) -> usize {
+    if hw == 0 || hw > 31 {
+        // Trap-frame bookkeeping probe: a 0/oversize hardware_thread means
+        // the interrupted thread's frame would be saved into slot 0 (the
+        // ISR context), so the thread later resumes with sepc=0/stack -
+        // exactly the IPF-at-0 / IPF-at-stack crashes under LCD load.
+        static mut BADN: u32 = 0;
+        unsafe {
+            if BADN < 8 {
+                BADN += 1;
+                // `println!` cannot be used this early: the log server's
+                // `Server` vtable is resolved from a static that is not bound
+                // yet, so its indirect call jumps to garbage (the wild-fetch IPF
+                // documented in platform/esp32s31/uart.rs). Raw UART marks
+                // instead: 'H', then the bad hardware_thread and the current pid,
+                // one hex digit each.
+                let hx = |n: usize| -> u8 {
+                    if n < 10 {
+                        b'0' + n as u8
+                    } else {
+                        b'a' + (n & 0xf) as u8
+                    }
+                };
+                crate::platform::esp32s31::uart::early_puts(b"{{");
+                crate::platform::esp32s31::uart::early_putc(hx(hw));
+                crate::platform::esp32s31::uart::early_putc(hx(crate::arch::current_pid().get() as usize));
+            }
+        }
+        0
+    } else {
+        hw - 1
+    }
+}
+#[cfg(not(feature = "esp32s31"))]
+#[inline]
+fn sane_hwthread(hw: usize) -> usize { hw - 1 }

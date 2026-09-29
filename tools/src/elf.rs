@@ -382,7 +382,7 @@ pub fn process_minielf(b: &[u8]) -> Result<MiniElf, ElfReadError> {
     // as the "not yet determined" marker.
     let mut alignment_offset: Option<u64> = None;
 
-    let mut sections = vec![];
+    let mut sections: Vec<MiniElfSection> = vec![];
 
     debug!("ELF: {:?}", elf.header);
     for ph in elf.program_iter() {
@@ -421,6 +421,7 @@ pub fn process_minielf(b: &[u8]) -> Result<MiniElf, ElfReadError> {
         debug!("    size:             {:?}", s.size());
         debug!("    link:             {:?}", s.link());
         let mut size = s.size();
+        let mut section_virt = s.address();
 
         let no_copy = s.get_type() == Ok(ShType::NoBits);
 
@@ -463,6 +464,36 @@ pub fn process_minielf(b: &[u8]) -> Result<MiniElf, ElfReadError> {
 
         // If this section gets copied, add it to the program stream.
         if s.get_type() != Ok(ShType::NoBits) {
+            if !sections.is_empty() {
+                // IniF maps the packed byte stream directly into virtual memory.
+                // Preserve the linked data address by extending this section
+                // backwards with zero padding. Do not change any linked VA or
+                // extend the previous section into this one's address range.
+                let page_size = crate::tags::PAGE_SIZE as u64;
+                let packed_phase = (program_offset + init_offset as u64) & (page_size - 1);
+                let virtual_phase = s.address() & (page_size - 1);
+                let phase_pad = (virtual_phase + page_size - packed_phase) & (page_size - 1);
+                if phase_pad != 0 {
+                    let previous = sections.last().unwrap();
+                    let previous_end = previous.virt as u64 + previous.size as u64;
+                    let gap = s.address().saturating_sub(previous_end);
+                    if phase_pad > gap {
+                        return Err(ElfReadError::SectionNotAligned(
+                            format!("{} cannot preserve its XIP page phase", name),
+                            phase_pad as usize,
+                        ));
+                    }
+                    program_data
+                        .seek(SeekFrom::Start(program_offset))
+                        .map_err(ElfReadError::FileSeekError)?;
+                    program_data
+                        .write(&vec![0u8; phase_pad as usize])
+                        .map_err(ElfReadError::WriteSectionError)?;
+                    program_offset += phase_pad;
+                    section_virt -= phase_pad;
+                    size += phase_pad;
+                }
+            }
             let section_data = s.raw_data(&elf);
             let pad_amount = if let Some(next_section) = section_iter.peek() {
                 if (section_data.len() + program_offset as usize + init_offset as usize)
@@ -504,7 +535,7 @@ pub fn process_minielf(b: &[u8]) -> Result<MiniElf, ElfReadError> {
             // This works so long as the nocopy sections are at the end of the MiniElf.
         }
         sections.push(MiniElfSection {
-            virt: s.address() as u32,
+            virt: section_virt as u32,
             size: size as u32,
             name: name.to_string(),
             flags,

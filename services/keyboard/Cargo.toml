@@ -34,6 +34,7 @@ early_settings = { path = "../early_settings" }
 precursor = ["utralib/precursor"]
 hosted = ["utralib/hosted"]
 renode = ["utralib/renode"]
+esp32s31 = ["utralib/esp32s31"]
 dvt = []
 debugprint = []
 debuginject = [

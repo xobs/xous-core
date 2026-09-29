@@ -42,6 +42,134 @@ static ORIGINAL_TID: AtomicUsize = AtomicUsize::new(2);
 
 static NS_TOFU: AtomicBool = AtomicBool::new(false);
 
+#[cfg(feature = "esp32s31")]
+struct FlashUserAccess {
+    saved: [(usize, usize, usize); 2], // PTE address, original entry, PTE physical address
+    count: usize,
+}
+
+#[cfg(feature = "esp32s31")]
+fn flash_user_begin(payload: usize, len: usize) -> core::result::Result<FlashUserAccess, xous_kernel::Error> {
+    let end = payload.checked_add(len).ok_or(xous_kernel::Error::BadAddress)?;
+    if end > USER_AREA_END {
+        return Err(xous_kernel::Error::BadAddress);
+    }
+    let mut access = FlashUserAccess { saved: [(0, 0, 0); 2], count: 0 };
+    for page in (payload & !(PAGE_SIZE - 1)..=((end - 1) & !(PAGE_SIZE - 1))).step_by(PAGE_SIZE) {
+        if access.count == access.saved.len() {
+            return Err(xous_kernel::Error::BadAddress);
+        }
+        let entry = crate::arch::mem::pagetable_entry(page)?;
+        let old = unsafe { entry.read_volatile() };
+        if old & crate::arch::mem::MMUFlags::VALID.bits() == 0 {
+            return Err(xous_kernel::Error::BadAddress);
+        }
+        let pte_pa = crate::arch::mem::virt_to_phys(entry as usize)?;
+        access.saved[access.count] = (entry as usize, old, pte_pa);
+        access.count += 1;
+    }
+    for (address, old, pte_pa) in &access.saved[..access.count] {
+        unsafe {
+            (*address as *mut usize).write_volatile(old & !(1 << 4)); // clear PTE U
+            crate::arch::mem::flush_pte_phys(*pte_pa);
+        }
+    }
+    unsafe { core::arch::asm!("sfence.vma") };
+    Ok(access)
+}
+
+#[cfg(feature = "esp32s31")]
+fn flash_user_end(access: FlashUserAccess) {
+    for (address, old, pte_pa) in &access.saved[..access.count] {
+        unsafe {
+            (*address as *mut usize).write_volatile(*old);
+            crate::arch::mem::flush_pte_phys(*pte_pa);
+        }
+    }
+    unsafe { core::arch::asm!("sfence.vma") };
+}
+
+#[cfg(feature = "esp32s31")]
+fn esp32s31_flash(op: usize, off: usize, len: usize, payload: usize) -> SysCallResult {
+    const FLASH_START: usize = 0x00f0_0000;
+    const FLASH_END: usize = 0x0100_0000;
+    const SECTOR_SIZE: usize = 0x1000;
+    const BLOCK_SIZE: usize = 0x1_0000;
+    const REQUEST: usize = 0xff80_2800;
+    const PAYLOAD: usize = 0xff80_2900;
+
+    match op {
+        0 => {}
+        1 | 2 => {
+            let alignment = if op == 1 { SECTOR_SIZE } else { BLOCK_SIZE };
+            if off & (alignment - 1) != 0 || len != alignment {
+                return Err(xous_kernel::Error::BadAlignment);
+            }
+        }
+        3 | 4 => {
+            if off & 3 != 0 || len & 3 != 0 {
+                return Err(xous_kernel::Error::BadAlignment);
+            }
+            if len > 256 {
+                return Err(xous_kernel::Error::InvalidArgument);
+            }
+            if op == 3 && len != 0 && (off >> 8) != ((off + len - 1) >> 8) {
+                return Err(xous_kernel::Error::InvalidArgument);
+            }
+        }
+        _ => return Err(xous_kernel::Error::InvalidArgument),
+    }
+
+    if op != 0 {
+        let end = off.checked_add(len).ok_or(xous_kernel::Error::BadAddress)?;
+        if off < FLASH_START || end > FLASH_END {
+            return Err(xous_kernel::Error::BadAddress);
+        }
+    }
+
+    unsafe {
+        if op == 3 && len != 0 {
+            let access = flash_user_begin(payload, len)?;
+            for i in 0..len {
+                core::ptr::write_volatile(
+                    (PAYLOAD + i) as *mut u8,
+                    core::ptr::read_volatile((payload + i) as *const u8),
+                );
+            }
+            flash_user_end(access);
+        }
+        let request = REQUEST as *mut u32;
+        for i in 0..8 {
+            core::ptr::write_volatile(request.add(i), 0);
+        }
+        core::ptr::write_volatile(request, op as u32);
+        core::ptr::write_volatile(request.add(1), off as u32);
+        core::ptr::write_volatile(request.add(2), len as u32);
+
+        let mut status: usize;
+        core::arch::asm!(
+            "fence iorw, iorw",
+            "li a7, 0x0c0de008",
+            ".short 0x9002",
+            inout("a0") 0usize => status,
+            out("a7") _,
+            options(nostack),
+        );
+
+        if op == 4 && status == 0 && len != 0 {
+            let access = flash_user_begin(payload, len)?;
+            for i in 0..len {
+                core::ptr::write_volatile(
+                    (payload + i) as *mut u8,
+                    core::ptr::read_volatile((PAYLOAD + i) as *const u8),
+                );
+            }
+            flash_user_end(access);
+        }
+        Ok(xous_kernel::Result::Scalar1(status))
+    }
+}
+
 #[derive(PartialEq)]
 enum ExecutionType {
     Blocking,
@@ -66,6 +194,14 @@ fn do_yield(_pid: PID, tid: TID) -> SysCallResult {
         return Ok(xous_kernel::Result::Ok);
     }
 
+    #[cfg(feature = "esp32s31")]
+    {
+        // 12.52: the raw "y"+hex(pid) UART probe that stood here ran on
+        // EVERY Yield. Same early_putc TEMT-drain cost as the SwitchTo
+        // probe (see there): yield loops are the hottest syscall path in
+        // the system, so this probe alone could throttle everything.
+        // Removed.
+    }
     let (parent_pid, parent_ctx) = unsafe {
         (&mut *(&raw mut SWITCHTO_CALLER)).take().expect("yielded when no parent context was present")
     };
@@ -407,6 +543,23 @@ fn send_message(pid: PID, tid: TID, cid: CID, message: Message) -> SysCallResult
                 let process = ss.get_process(pid).expect("Can't get current process");
                 let ppid = process.ppid;
                 unsafe { SWITCHTO_CALLER = None };
+                #[cfg(feature = "esp32s31")]
+                {
+                    // The parent can be Sleeping here (the scheduler idled
+                    // it), in which case the park switch below fails with
+                    // ProcessNotFound *after* the client's pages were
+                    // already lent - leaving the lent page unreachable and
+                    // the client free to run into a page fault on its
+                    // (now Shared-marked) stack page. Re-arm the parent's
+                    // current thread so the park always has a thread to
+                    // switch to.
+                    if let Ok(parent) = ss.get_process(ppid) {
+                        if matches!(parent.state(), crate::services::ProcessState::Sleeping) {
+                            let ptid = parent.current_thread;
+                            ss.ready_thread(ppid, ptid).expect("couldn't re-arm parent thread");
+                        }
+                    }
+                }
                 let result = ss
                     .activate_process_thread(tid, ppid, 0, false, PostActivateOp::None)
                     .map(|_| Ok(xous_kernel::Result::ResumeProcess))
@@ -764,6 +917,10 @@ fn reply_and_receive_next(
 
 fn receive_message(pid: PID, tid: TID, sid: SID, blocking: ExecutionType) -> SysCallResult {
     SystemServices::with_mut(|ss| {
+        #[cfg(feature = "esp32s31")]
+        if ss.current_pid() == pid {
+            ss.mark_reentered_thread_running(pid, tid)?;
+        }
         assert!(ss.thread_is_running(pid, tid), "current thread is not running");
         // See if there is a pending message.  If so, return immediately.
         let sidx = ss.sidx_from_sid(sid, pid).ok_or(xous_kernel::Error::ServerNotFound)?;
@@ -797,11 +954,28 @@ fn receive_message(pid: PID, tid: TID, sid: SID, blocking: ExecutionType) -> Sys
         if cfg!(baremetal) {
             unsafe { SWITCHTO_CALLER = None };
             let ppid = ss.get_process(pid).expect("Can't get current process").ppid;
+            #[cfg(feature = "esp32s31")]
+            // The parent can be Sleeping here (the scheduler idled it), in
+            // which case the park switch below fails with ProcessNotFound.
+            // Re-arm the parent's current thread so the park always has a
+            // thread to switch to (same pattern as the SendMessage path and
+            // terminate_process).
+            {
+                if let Ok(parent) = ss.get_process(ppid) {
+                    if matches!(parent.state(), crate::services::ProcessState::Sleeping) {
+                        let ptid = parent.current_thread;
+                        ss.ready_thread(ppid, ptid).expect("couldn't re-arm parent thread");
+                    }
+                }
+            }
             // TODO: Advance thread
             let result = ss
                 .activate_process_thread(tid, ppid, 0, false, PostActivateOp::None)
                 .map(|_| Ok(xous_kernel::Result::ResumeProcess))
                 .unwrap_or(Err(xous_kernel::Error::ProcessNotFound));
+            if result.is_err() {
+                println!("[!] recv park FAIL pid={} ppid={} tid={} (activate parent thread failed)", pid, ppid, tid);
+            }
             ss.set_last_thread(PID::new(ORIGINAL_PID.load(Relaxed)).unwrap(), ORIGINAL_TID.load(Relaxed))
                 .ok();
             result
@@ -816,9 +990,6 @@ fn receive_message(pid: PID, tid: TID, sid: SID, blocking: ExecutionType) -> Sys
 
 pub fn handle(pid: PID, tid: TID, in_irq: bool, call: SysCall) -> SysCallResult {
     klog!("KERNEL({}:{}): Syscall {:x?}, in_irq={}", pid, tid, call, in_irq);
-    // let call_string = format!("{:x?}", call);
-    // let start_time = std::time::Instant::now();
-    #[allow(clippy::let_and_return)]
     let result = if in_irq && !call.can_call_from_interrupt() {
         klog!("[!] Called {:?} that's cannot be called from the interrupt handler!", call);
         Err(xous_kernel::Error::InvalidSyscall)
@@ -826,24 +997,15 @@ pub fn handle(pid: PID, tid: TID, in_irq: bool, call: SysCall) -> SysCallResult 
         handle_inner(pid, tid, in_irq, call)
     };
 
-    // println!("KERNEL [{:2}:{:2}] Syscall took {:7} usec: {}", pid, tid, start_time.elapsed().as_micros(),
-    // call_string);
-
-    klog!(
-        " -> ({}:{}) {:x?}",
-        crate::arch::current_pid(),
-        crate::arch::process::Process::current().current_tid(),
-        result
-    );
     result
 }
 
 pub fn handle_inner(pid: PID, tid: TID, in_irq: bool, call: SysCall) -> SysCallResult {
     match call {
-        SysCall::MapMemory(phys, virt, size, req_flags) => {
+        SysCall::MapMemory(phys, mut virt, size, req_flags) => {
             MemoryManager::with_mut(|mm| {
                 let phys_ptr = phys.map(|x| x.get() as *mut u8).unwrap_or(core::ptr::null_mut());
-                let virt_ptr = virt.map(|x| x.get() as *mut u8).unwrap_or(core::ptr::null_mut());
+                let mut virt_ptr = virt.map(|x| x.get() as *mut u8).unwrap_or(core::ptr::null_mut());
 
                 // Don't let the address exceed the user area (unless it's PID 1)
                 if pid.get() != 1
@@ -880,11 +1042,28 @@ pub fn handle_inner(pid: PID, tid: TID, in_irq: bool, call: SysCall) -> SysCallR
                     return Ok(xous_kernel::Result::MemoryRange(range));
                 }
 
+                // esp32s31 bring-up: these per-MapMemory prints used to be
+                // unconditional.  They are suppressed: the log-record lend
+                // path has a chronic corruption bug (session notes item 3,
+                // also implicated in the garbage-tid terminate crash) that
+                // heavy logging reliably provokes.
+                #[cfg(feature = "esp32s31-mapmem-debug")]
+                println!("[!] mapmem pid={} phys={:08x} virt={:08x} size={:08x} cur_before={}",
+                    pid.get(), phys_ptr as usize, virt_ptr as usize, size.get(),
+                    crate::arch::process::current_pid().get());
                 let range =
                     mm.map_range(phys_ptr, virt_ptr, size.get(), pid, req_flags, MemoryType::Default)?;
 
                 if !phys_ptr.is_null() {
-                    if mm.is_main_memory(phys_ptr) {
+                    if mm.is_main_memory(phys_ptr)
+                        && (req_flags & xous_kernel::MemoryFlags::W) == xous_kernel::MemoryFlags::W
+                    {
+                        // Zero-fill freshly-claimed RAM pages.  Read-only
+                        // explicit maps (e.g. the graphics server's font ROM
+                        // at 0x500c_0000) must NEVER be zeroed: the fill runs
+                        // under the caller's freshly-written R-only PTE and
+                        // takes a store page fault (and would destroy the
+                        // backing contents anyway).
                         unsafe { core::ptr::write_bytes(range.as_mut_ptr(), 0, range.len()) };
                     }
                     for offset in
@@ -895,6 +1074,8 @@ pub fn handle_inner(pid: PID, tid: TID, in_irq: bool, call: SysCall) -> SysCallR
                             .expect("couldn't hand page to user");
                     }
                 }
+            #[cfg(feature = "esp32s31-mapmem-debug")]
+            println!("[!] mapmem done pid={} cur_after={}", pid.get(), crate::arch::process::current_pid().get());
 
                 Ok(xous_kernel::Result::MemoryRange(range))
             })
@@ -995,16 +1176,58 @@ pub fn handle_inner(pid: PID, tid: TID, in_irq: bool, call: SysCall) -> SysCallR
                 );
                 *(&mut *(&raw mut SWITCHTO_CALLER)) = Some((pid, tid));
             }
+            #[cfg(feature = "esp32s31")]
+            {
+                // 12.52: the raw "s"+hex(pid)+hex(tid) UART probe that stood
+                // here ran on EVERY context switch. early_putc waits for the
+                // UART TEMT bit (full TX drain at 115200 = ~87us per byte,
+                // ~0.3ms per switch) and the 30k-poll bound spins ~4.5ms
+                // when the line is busy - so a yield-looping service
+                // throttled the ENTIRE OS to UART speed (the always-slow
+                // symptom) and the probe bytes leaking raw were the binary
+                // junk pattern in every capture. Removed; use the trap
+                // record ring or the JTAG mirror for switch forensics.
+            }
             // println!(
             //     "Activating process thread {} in pid {} coming from pid {} thread {}",
             //     new_context, new_pid, pid, tid
             // );
-            let new_tid = ss.activate_process_thread(tid, new_pid, new_tid, true, PostActivateOp::None)?;
+            let new_tid = match ss.activate_process_thread(
+                tid,
+                new_pid,
+                new_tid,
+                true,
+                PostActivateOp::None,
+            ) {
+                Ok(t) => t,
+                Err(e) => {
+                    // The switch did not happen, so the caller recorded above
+                    // must not survive - otherwise the next `SwitchTo` trips the
+                    // "called twice" assert. Reachable whenever a process is
+                    // `Ready` but has no runnable thread bit for the chosen tid.
+                    unsafe { *(&mut *(&raw mut SWITCHTO_CALLER)) = None };
+                    return Err(e);
+                }
+            };
             ORIGINAL_PID.store(new_pid.get(), Relaxed);
             ORIGINAL_TID.store(new_tid, Relaxed);
             Ok(xous_kernel::Result::ResumeProcess)
         }),
         SysCall::ClaimInterrupt(no, callback, arg) => {
+            // Reserve 64 KiB at 0x70000000 for deferred interrupt callbacks.
+            // Heavy Wi-Fi work runs later in process context, not on this stack.
+            #[cfg(feature = "esp32s31")]
+            let _ = handle_inner(
+                pid,
+                tid,
+                in_irq,
+                SysCall::MapMemory(
+                    None,
+                    xous_kernel::MemoryAddress::new(0x7000_0000),
+                    xous_kernel::MemorySize::new(0x1_0000).unwrap(),
+                    xous_kernel::MemoryFlags::R | xous_kernel::MemoryFlags::W,
+                ),
+            );
             interrupt_claim(no, pid as definitions::PID, callback, arg).map(|_| xous_kernel::Result::Ok)
         }
         SysCall::FreeInterrupt(no) => {
@@ -1543,7 +1766,45 @@ pub fn handle_inner(pid: PID, tid: TID, in_irq: bool, call: SysCall) -> SysCallR
         }
 
         #[cfg(not(feature = "bao1x"))]
-        SysCall::PlatformSpecific(_a1, _a2, _a3, _a4, _a5, _a6, _a7) => {
+        SysCall::PlatformSpecific(a1, a2, a3, a4, a5, a6, a7) => {
+            #[cfg(feature = "esp32s31")]
+            {
+                const FLASH_MAGIC: usize = 0xC0DE_0003;
+                if a1 == FLASH_MAGIC {
+                    return esp32s31_flash(a2, a3, a4, a5);
+                }
+                // ESP32-S31 console: user-mode stores to the UART APB window
+                // are silently dropped on this stepping, so services cannot
+                // print directly. Magic op: echo up to 24 bytes (a2..a7,
+                // little-endian per word, NUL-terminated) to the kernel's
+                // UART. The write happens here in S-mode, which is visible.
+                const THREAD_PC_MAGIC: usize = 0xC0DE_0002;
+                if a1 == THREAD_PC_MAGIC {
+                    let target_pid = PID::new(a2 as u8).ok_or(xous_kernel::Error::InvalidPID)?;
+                    let mut pc = 0;
+                    crate::services::SystemServices::with_mut(|ss| {
+                        let current_pid = ss.current_pid();
+                        ss.get_process(target_pid)?.activate()?;
+                        let process = crate::arch::process::Process::current();
+                        pc = process.thread(a3).sepc;
+                        ss.get_process(current_pid)?.activate()
+                    })?;
+                    return Ok(xous_kernel::Result::Scalar5(pc, 0, 0, 0, 0));
+                }
+                const CONSOLE_MAGIC: usize = 0xC0DE_0001;
+                if a1 == CONSOLE_MAGIC {
+                    for word in [a2, a3, a4, a5, a6, a7] {
+                        for shift in [0, 8, 16, 24] {
+                            let byte = ((word >> shift) & 0xff) as u8;
+                            if byte == 0 {
+                                return Ok(xous_kernel::Result::Scalar5(0, 0, 0, 0, 0));
+                            }
+                            crate::platform::esp32s31::uart::early_putc(byte);
+                        }
+                    }
+                    return Ok(xous_kernel::Result::Scalar5(0, 0, 0, 0, 0));
+                }
+            }
             unimplemented!("No platform specific calls for this platform")
         }
 

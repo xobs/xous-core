@@ -15,6 +15,7 @@ xous-names = { package = "xous-api-names", version = "0.9.73" }
 log = "0.4.14"
 num-derive = { version = "0.4.2", default-features = false }
 num-traits = { version = "0.2.14", default-features = false }
+riscv = "0.14.0"
 susres = { path = "../../api/xous-api-susres", package = "xous-api-susres" }
 rkyv = { version = "0.8.8", default-features = false, features = [
   "std",
@@ -57,12 +58,15 @@ features = [
   "socket-icmp",
   "socket-udp",
   "socket-tcp",
+  "socket-dhcpv4",
 ]
 
 [features]
 precursor = ["utralib/precursor"]
 hosted = ["utralib/hosted"]
 renode = ["utralib/renode"]
+esp32s31 = []
+wifi-probe = ["esp32s31"]
 renode-minimal = []
 # Tier-2 test images: a real DHCP peer (emulation/linux-server.resc) is on the
 # switch, so skip the renode-minimal static-config seed and take a real lease.

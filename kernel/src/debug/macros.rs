@@ -9,9 +9,21 @@ macro_rules! print {
     ($($args:tt)+) => {{
         #[allow(unused_unsafe)]
         unsafe {
-			use core::fmt::Write;
+            use core::fmt::Write;
             if let Some(stream) = &mut *(&raw mut crate::debug::shell::OUTPUT) {
                 write!(stream, $($args)+).unwrap();
+            } else {
+                // Before the shell exists there is no log path at all, which made
+                // early kernel faults and scheduler progress invisible. Write
+                // straight to the boot UART through a concrete type - `Output`
+                // wraps a `dyn SerialWrite`, and an indirect call through an
+                // object that is not set up yet is exactly what used to take the
+                // boot down.
+                #[cfg(feature = "esp32s31")]
+                {
+                    let mut early = crate::platform::esp32s31::KlogUart;
+                    write!(early, $($args)+).ok();
+                }
             }
         }
     }};

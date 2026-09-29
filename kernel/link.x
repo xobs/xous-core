@@ -21,6 +21,11 @@ SECTIONS
     KEEP(*(.init));
     KEEP(*(.init.rust));
     . = ALIGN(4);
+    /* ESP32-S31 CLIC dispatches traps to stvec.BASE with BASE[5:0]
+       zeroed, so _start_trap (first symbol in .trap) must sit on a
+       64-byte boundary.  Note: gas/LLVM .balign on this target pads
+       short (+0x3e), so alignment is enforced here instead. */
+    . = ALIGN(64);
     KEEP(*(.trap));
     KEEP(*(.trap.rust));
 

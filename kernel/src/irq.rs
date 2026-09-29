@@ -8,7 +8,7 @@ use crate::arch;
 static mut IRQ_HANDLERS: [Option<(PID, MemoryAddress, Option<MemoryAddress>)>; 32] = [None; 32];
 
 #[cfg(baremetal)]
-pub fn handle(irqs_pending: usize) -> Result<xous_kernel::Result, xous_kernel::Error> {
+pub fn handle(irqs_pending: usize) -> Result<bool, xous_kernel::Error> {
     use crate::services::SystemServices;
     // Unsafe is required here because we're accessing a static
     // mutable value, and it could be modified from various threads.
@@ -38,7 +38,7 @@ pub fn handle(irqs_pending: usize) -> Result<xous_kernel::Result, xous_kernel::E
                                 arg.map(|x| x.get() as *mut usize).unwrap_or(core::ptr::null_mut::<usize>()),
                             ),
                         )
-                        .map(|_| xous_kernel::Result::ResumeProcess)
+                        .map(|_| true)
                     });
                 } else {
                     klog!("[!] Masked an unhandled IRQ #{:?}", irq_no);
@@ -50,7 +50,7 @@ pub fn handle(irqs_pending: usize) -> Result<xous_kernel::Result, xous_kernel::E
             }
         }
     }
-    Ok(xous_kernel::Result::ResumeProcess)
+    Ok(false)
 }
 
 #[allow(dead_code)] // needed to silence a hosted mode warning

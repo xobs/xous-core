@@ -50,18 +50,19 @@ pub unsafe extern "C" fn init(
 ) {
     args::KernelArguments::init(arg_offset);
     let args = args::KernelArguments::get();
-    // Everything needs memory, so the first thing we should do is initialize the memory manager.
+    // Everything needs memory, so initialize the memory manager first.
     crate::mem::MemoryManager::with_mut(|mm| {
         mm.init_from_memory(rpt_offset, xpt_offset, &args).expect("couldn't initialize memory manager")
     });
     SystemServices::with_mut(|system_services| system_services.init_from_memory(init_offset, &args));
 
-    // Now that the memory manager is set up, perform any architecture and
-    // platform specific initializations.
     arch::init();
     platform::init();
 
-    println!("KMAIN (clean boot): Supervisor mode started...");
+    #[cfg(feature = "esp32s31")]
+    crate::platform::esp32s31::uart::early_puts(
+        b"KMAIN (clean boot): Supervisor mode started...\r\n",
+    );
 
     // rand::init() already clears the initial pipe, but pump the TRNG a little more out of no other reason
     // than sheer paranoia
@@ -88,7 +89,6 @@ fn next_pid_to_run(last_pid: Option<PID>) -> Option<PID> {
         None
     })
 }
-
 /// Common main function for baremetal and hosted environments.
 #[no_mangle]
 pub extern "C" fn kmain() {
@@ -114,8 +114,19 @@ pub extern "C" fn kmain() {
             Some(pid) => {
                 #[cfg(feature = "debug-print")]
                 println!("  PID{:?}->{:?}", last_pid, pid); // keep this succinct as it happens often
-                xous_kernel::rsyscall(xous_kernel::SysCall::SwitchTo(pid, 0))
-                    .expect("couldn't switch to pid");
+                // `SwitchTo(pid, 0)`: a tid of 0 means "any runnable thread" -
+                // the activator takes the process's previous thread, or
+                // round-robins through the runnable-thread mask when that one is
+                // blocked. Naming a fixed tid here wrongly rejects a process
+                // whose initial thread happens to be blocked while other threads
+                // are runnable ("process state is Ready(..), but new thread N is
+                // not runnable").
+                match xous_kernel::rsyscall(xous_kernel::SysCall::SwitchTo(pid, 0))
+                {
+                    Ok(_) => {}
+                    // A process without an established thread is skipped.
+                    Err(_) => {}
+                }
             }
             None => {
                 #[cfg(feature = "debug-print")]

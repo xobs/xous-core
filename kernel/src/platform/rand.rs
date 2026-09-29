@@ -9,6 +9,8 @@ pub fn get_u32() -> u32 {
     let rand = crate::platform::precursor::rand::get_u32();
     #[cfg(any(feature = "atsama5d27"))]
     let rand = crate::platform::atsama5d2::rand::get_u32();
+    #[cfg(feature = "esp32s31")]
+    let rand = crate::platform::esp32s31::rand::get_u32();
 
     rand
 }

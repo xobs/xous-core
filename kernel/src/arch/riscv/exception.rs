@@ -165,6 +165,14 @@ impl RiscvException {
     pub fn from_regs(cause: usize, epc: usize, tval: usize) -> RiscvException {
         use RiscvException::*;
 
+        // ESP32-S31 (T-Head CLIC): scause carries the exit privilege field in
+        // bits [30:28] and the interrupt id in [27:16] even for synchronous
+        // exceptions - e.g. a StorePageFault arrives as 0x1000_000f, which
+        // decoded as "ReservedFault" and hid the real fault class. Keep the
+        // interrupt flag (bit31) and the exception/interrupt code (low 12);
+        // discard the CLIC side-band fields.
+        let cause = if cause & 0x8000_0000 != 0 { cause & 0x8000_0fff } else { cause & 0x0000_00ff };
+
         if epc == 0 && tval == 0 && cause == 0 {
             return NoException;
         }

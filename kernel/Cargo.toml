@@ -56,6 +56,9 @@ atsama5d27 = ["utralib/atsama5d27"]
 precursor = ["utralib/precursor"]
 hosted = ["utralib/hosted"]
 renode = ["utralib/renode"]
+fpu_enabled = []
+esp32s31 = ["utralib/esp32s31", "fpu_enabled"]
+esp32s31-mapmem-debug = []   # per-MapMemory console prints (bring-up only)
 
 debug-print = []
 gdb-stub = ["gdbstub", "gdbstub_arch", "bao1x-api"]

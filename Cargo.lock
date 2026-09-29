@@ -964,6 +964,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "boot0"
+version = "0.1.0"
+
+[[package]]
 name = "build_const"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4463,6 +4467,7 @@ dependencies = [
  "num-traits",
  "pddb",
  "precursor-hal",
+ "riscv",
  "rkyv 0.8.8",
  "smoltcp",
  "trng",

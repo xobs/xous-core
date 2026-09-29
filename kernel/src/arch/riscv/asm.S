@@ -1,4 +1,4 @@
-// rustc/LLVM does not run the C preprocessor for global_asm!. The caller
+// Assembled via global_asm!() (rustc/LLVM, no C preprocessor). The caller
 // supplies REGBYTES and HAS_ATOMICS from the Rust target configuration.
 .macro STORE reg, target
 .if REGBYTES == 8
@@ -22,6 +22,83 @@
 .endif
 .endm
 
+.if FPU_ENABLED != 0
+.option arch, +f
+.set CONTEXT_BASE, 0xff805000
+.set THREAD_SHIFT, 8
+.macro SAVE_FPU base
+    fsw f0, 32*REGBYTES(\base)
+    fsw f1, 33*REGBYTES(\base)
+    fsw f2, 34*REGBYTES(\base)
+    fsw f3, 35*REGBYTES(\base)
+    fsw f4, 36*REGBYTES(\base)
+    fsw f5, 37*REGBYTES(\base)
+    fsw f6, 38*REGBYTES(\base)
+    fsw f7, 39*REGBYTES(\base)
+    fsw f8, 40*REGBYTES(\base)
+    fsw f9, 41*REGBYTES(\base)
+    fsw f10, 42*REGBYTES(\base)
+    fsw f11, 43*REGBYTES(\base)
+    fsw f12, 44*REGBYTES(\base)
+    fsw f13, 45*REGBYTES(\base)
+    fsw f14, 46*REGBYTES(\base)
+    fsw f15, 47*REGBYTES(\base)
+    fsw f16, 48*REGBYTES(\base)
+    fsw f17, 49*REGBYTES(\base)
+    fsw f18, 50*REGBYTES(\base)
+    fsw f19, 51*REGBYTES(\base)
+    fsw f20, 52*REGBYTES(\base)
+    fsw f21, 53*REGBYTES(\base)
+    fsw f22, 54*REGBYTES(\base)
+    fsw f23, 55*REGBYTES(\base)
+    fsw f24, 56*REGBYTES(\base)
+    fsw f25, 57*REGBYTES(\base)
+    fsw f26, 58*REGBYTES(\base)
+    fsw f27, 59*REGBYTES(\base)
+    fsw f28, 60*REGBYTES(\base)
+    fsw f29, 61*REGBYTES(\base)
+    fsw f30, 62*REGBYTES(\base)
+    fsw f31, 63*REGBYTES(\base)
+.endm
+.macro RESTORE_FPU base
+    flw f0, 32*REGBYTES(\base)
+    flw f1, 33*REGBYTES(\base)
+    flw f2, 34*REGBYTES(\base)
+    flw f3, 35*REGBYTES(\base)
+    flw f4, 36*REGBYTES(\base)
+    flw f5, 37*REGBYTES(\base)
+    flw f6, 38*REGBYTES(\base)
+    flw f7, 39*REGBYTES(\base)
+    flw f8, 40*REGBYTES(\base)
+    flw f9, 41*REGBYTES(\base)
+    flw f10, 42*REGBYTES(\base)
+    flw f11, 43*REGBYTES(\base)
+    flw f12, 44*REGBYTES(\base)
+    flw f13, 45*REGBYTES(\base)
+    flw f14, 46*REGBYTES(\base)
+    flw f15, 47*REGBYTES(\base)
+    flw f16, 48*REGBYTES(\base)
+    flw f17, 49*REGBYTES(\base)
+    flw f18, 50*REGBYTES(\base)
+    flw f19, 51*REGBYTES(\base)
+    flw f20, 52*REGBYTES(\base)
+    flw f21, 53*REGBYTES(\base)
+    flw f22, 54*REGBYTES(\base)
+    flw f23, 55*REGBYTES(\base)
+    flw f24, 56*REGBYTES(\base)
+    flw f25, 57*REGBYTES(\base)
+    flw f26, 58*REGBYTES(\base)
+    flw f27, 59*REGBYTES(\base)
+    flw f28, 60*REGBYTES(\base)
+    flw f29, 61*REGBYTES(\base)
+    flw f30, 62*REGBYTES(\base)
+    flw f31, 63*REGBYTES(\base)
+.endm
+.else
+.set CONTEXT_BASE, 0xff801000
+.set THREAD_SHIFT, 7
+.endif
+
 /*
     Entry point of all programs (_start).
 
@@ -36,14 +113,17 @@
 .global _start
 
 _start:
-    // Set trap handler, which will be called
-    // on interrupts and cpu faults
+.if FPU_ENABLED != 0
+    li      t0, 0x6000
+    csrs    sstatus, t0
+.endif
     la t0, _start_trap
+.if ESP32S31 != 0
+    // S31 S-mode requires CLIC vectored mode; direct/legacy writes trap.
+    ori t0, t0, 3
+.endif
     csrw stvec, t0
-
-    /////// resume prep code
-    // if resume flag is false (0), skip this section
-    andi        a7, a7, 0x2  // select just the resume flag
+    andi        a7, a7, 0x2
     beq         a7, zero, coldboot
 
     /*
@@ -74,15 +154,9 @@ _start:
     j           _start_trap_rust
 
 coldboot:
-    // Note that registers $a0-$a7 still contain the kernel arguments
-
-    // Jump to a program to initialize global variables.
-    // Note that at this point, the .data section should
-    // have already been set up by the loader.
+    // Registers a0-a7 still contain the kernel arguments.
+    // Initialize globals, then enter the kernel main loop.
     jal x1, init
-
-    // Call the kmain function.  This function diverges, so
-    // shouldn't ever return.
     j kmain
 
 
@@ -94,15 +168,31 @@ coldboot:
     elsewhere.
 */
 .section .trap, "ax"
+// S31 fetches (stvec & ~0x3f) + 4*id. Provide fixed-width vectors to the
+// shared handler; other RISC-V targets enter _start_trap_common directly.
 .global _start_trap
 
 _start_trap:
+.if ESP32S31 != 0
+    .option push
+    .option norvc
+    .option norelax
+    .rept 16
+    j _start_trap_common
+    .endr
+    .option pop
+.endif
+
+_start_trap_common:
     csrw        sscratch, sp
-    li          sp, 0xff801000
+    li          sp, CONTEXT_BASE
     STORE       x1, 0*REGBYTES(sp)  // Store x1 in the scratch field
     LOAD        x1, 1*REGBYTES(sp)  // Load current context number
-    slli        x1, x1, 7           // Multiply current context number by 32
-    add         sp, sp, x1          // Set $sp to 0xff801000 + (current_context * 32)
+    slli        x1, x1, THREAD_SHIFT
+    add         sp, sp, x1          // Set $sp to CONTEXT_BASE + (current_context * THREAD_SIZE)
+.if FPU_ENABLED != 0
+    addi        sp, sp, -128        // Account for ProcessImpl's 128-byte header
+.endif
 
     STORE       x1, 0*REGBYTES(sp)
     // Skip SP for now
@@ -140,9 +230,13 @@ _start_trap:
     csrr        t0, sepc
     STORE       t0, 31*REGBYTES(sp)
 
+.if FPU_ENABLED != 0
+    SAVE_FPU sp
+.endif
+
     // Save x1, which was used to calculate the offset.  Prior to
-    // calculating, it was stashed at 0xff801000.
-    li          t0, 0xff801000
+    // calculating, it was stashed at CONTEXT_BASE.
+    li          t0, CONTEXT_BASE
     LOAD        t1, 0*REGBYTES(t0)
     STORE       t1, 0*REGBYTES(sp)
 
@@ -165,7 +259,13 @@ _start_trap:
 */
 .global _xous_resume_context
 _xous_resume_context:
+.if ESP32S31 != 0
+    csrw      stval, a1
+.endif
     move        sp, a0
+.if FPU_ENABLED != 0
+    RESTORE_FPU sp
+.endif
 
     LOAD        x1, 0*REGBYTES(sp)
     // Clear any reservations, invalidating any atomic operations
@@ -202,10 +302,25 @@ _xous_resume_context:
     LOAD        x30, 29*REGBYTES(sp)
     LOAD        x31, 30*REGBYTES(sp)
 
+.if ESP32S31 != 0
+    csrr      t0, sstatus
+    andi      t0, t0, 0x100
+    bnez      t0, .Lxous_resume_supervisor
+    LOAD        t0, 16*REGBYTES(sp)
+    csrw      sscratch, t0
+    LOAD        t0, 4*REGBYTES(sp)
+    li        a7, 0x0c0de007
+    LOAD        x2, 1*REGBYTES(sp)
+    ebreak
+.Lxous_resume_supervisor:
+    LOAD        t0, 4*REGBYTES(sp)
+    LOAD        x2, 1*REGBYTES(sp)
+    sret
+.else
     // Restore SP
     LOAD        x2, 1*REGBYTES(sp)
     sret
-
+.endif
 
 /*
     Return from a syscall with arguments (_xous_syscall_return_result)
@@ -217,8 +332,14 @@ _xous_resume_context:
 */
 .global _xous_syscall_return_result
 _xous_syscall_return_result:
+.if ESP32S31 != 0
+    csrw      stval, a2
+.endif
 
     move        sp, a1
+.if FPU_ENABLED != 0
+    RESTORE_FPU sp
+.endif
     LOAD        t0, 31*REGBYTES(sp)
     csrw        sepc, t0
 
@@ -273,10 +394,25 @@ _xous_syscall_return_result:
 
     fence
 
+.if ESP32S31 != 0
+    csrr      t0, sstatus
+    andi      t0, t0, 0x100
+    bnez      t0, .Lxous_result_supervisor
+    csrw      sscratch, a7
+    LOAD        t0, 4*REGBYTES(sp)
+    li        a7, 0x0c0de007
+    LOAD        x2, 1*REGBYTES(sp)
+    ebreak
+.Lxous_result_supervisor:
+    LOAD        t0, 4*REGBYTES(sp)
+    LOAD        x2, 1*REGBYTES(sp)
+    sret
+.else
     // Restore SP
     //csrr      t0, sscratch
     LOAD        x2, 1*REGBYTES(sp)
     sret
+.endif
 
 
 .global flush_mmu

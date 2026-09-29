@@ -33,7 +33,9 @@ impl fmt::Display for IniF {
         let mut load_offset = self.load_offset;
         for section in &self.sections {
             writeln!(f, "        Loaded from {:08x} - {}", load_offset, section)?;
-            load_offset += section.size as u32;
+            if !section.flags.contains(MiniElfFlags::NOCOPY) {
+                load_offset += section.size as u32;
+            }
         }
         writeln!(
             f,
@@ -103,7 +105,9 @@ impl XousArgument for IniF {
             let mut word2 = section.size.to_le_bytes();
             word2[3] = section.flags.bits();
             written += output.write(&word2)?;
-            flash_offset += section.size;
+            if !section.flags.contains(MiniElfFlags::NOCOPY) {
+                flash_offset += section.size;
+            }
         }
         Ok(written)
     }

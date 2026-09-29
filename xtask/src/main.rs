@@ -205,13 +205,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // extract features, and especially track language features
     let features = get_flag("--feature")?;
 
-    setup_curve25519_backend(&features);
-
     let mut language_set = false;
-    for feature in features {
-        builder.add_feature(&feature);
+    for feature in &features {
+        builder.add_feature(feature);
         if feature.starts_with("xous/lang-") {
-            track_language_changes(&feature, &cargo_configs)?;
+            track_language_changes(feature, &cargo_configs)?;
             language_set = true;
         }
     }
@@ -249,10 +247,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let boot0_path = get_flag("--boot0")?.first().cloned();
     let boot1_path = get_flag("--boot1")?.first().cloned();
+    // set by the esp32s31-image verb; triggers the boot0 post-build step below
+    let mut build_esp32s31_boot0 = false;
 
     // ---- now process the verb plus position dependent arguments ----
     let mut args = env::args();
     let task = args.nth(1);
+    setup_curve25519_backend(&features, task.as_deref());
     match task.as_deref() {
         Some("install-toolkit") | Some("install-toolchain") => {
             let arg = env::args().nth(2);
@@ -389,12 +390,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             builder.target_renode();
             // builder.target_bao1x_soc();
             builder.add_loader_feature("debug-print");
+            // Maps UART0 at 0xffcf0000 in the kernel's page table so the kernel
+            // can print before its platform init has run (see
+            // kernel/src/platform/esp32s31/uart.rs::early_putc).
+            builder.add_loader_feature("early-printk");
             builder.add_loader_feature("swap");
             builder.add_kernel_feature("swap");
             builder.add_feature("swap");
             builder.add_kernel_feature("debug-swap");
             // builder.add_kernel_feature("debug-swap-verbose");
-            // builder.add_kernel_feature("debug-print");
+            builder.add_kernel_feature("debug-print");
             builder.add_loader_feature("resume");
             // It is important that this is the first service added, because the swapper *must* be in PID 2
             builder.add_service("xous-swapper", LoaderRegion::Flash);
@@ -525,7 +530,68 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .add_apps(&get_cratespecs());
         }
 
-        // ------ Precursor hardware image configs ------
+        // ------ ESP32-S31 hardware image configs ------
+        Some("esp32s31-image") => {
+            // IPv6 link-local, DHCP IPv4, and loopback coexist on the S31 interface.
+            std::env::set_var("SMOLTCP_IFACE_MAX_ADDR_COUNT", "3");
+            // All services run XIP from the flash window (bao1x model):
+            // the 424 KiB usable SRAM can't hold the ~2.4 MiB init bundle.
+            // Read-only sections are MMU-mapped straight out of flash; only
+            // data/bss/stacks consume SRAM.
+            builder.target_esp32s31();
+            // v2p: lets services resolve physical addresses (graphics DMA
+            // against the shared framebuffer uses this on flash-XIP targets).
+            builder.add_kernel_feature("v2p");
+            // Position-independent code model for the PSRAM identity link
+
+            // Console output: loader debug prints stay ON (bounded, pre-kernel).
+            // Kernel per-syscall/fault logging is OFF: at 115200 baud every
+            // log line costs ~13 ms and the syscall flood starves real work
+            // (the graphics FB fill took minutes). The original timing
+            // flakiness that motivated debug-print ON is addressed by the
+            // loader RPT marks, the esp32s31 print_map gate, and the
+            // panic-proofed log server. Panic output stays on.
+            builder.add_kernel_feature("print-panics");
+            builder.add_loader_feature("debug-print");
+            // Retain early loader diagnostics. S31 uses its krn_l0 UART alias;
+            // the legacy 0xffcf0000 mapping is compiled out for this target.
+            builder.add_loader_feature("early-printk");
+            // Build the kernel and loader first. Shared services and drivers
+            // join this image in their respective commits.
+            build_esp32s31_boot0 = true;
+        }
+        Some("esp32s31-flash") => {
+            // Flash the artifacts produced by `esp32s31-image`.
+            //
+            // Flash layout (matches loader/src/platform/esp32s31.rs):
+            //   0x00000..0x02000  reserved (flash-encryption, per esptool)
+            //   0x02000  boot0 image (ESP image format)
+            //   0x20000  loader.bin (flashed at its flash-XIP VMA offset)
+            //   0x200000 xous.img (signed kernel + init bundle; KERNEL_OFFSET)
+            //
+            // Download mode is entered in software: the Korvo-1 auto-program
+            // circuit (U16) drives EN and the GPIO61 boot strap from the
+            // CP2102N's RTS/DTR, so pulsing (dtr,rts)=(0,1)->(1,0) resets the
+            // chip with the strap low. tools/esp32s31_flash.py owns that
+            // sequence and picks the transport - the chip's USB-Serial-JTAG
+            // debug port (303a:0020) is the only link whose download protocol
+            // the ROM answers on this board.
+            use std::process::Command;
+            let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .expect("xtask lives in the repo");
+            let mut cmd = Command::new("python3");
+            cmd.arg(repo.join("tools/esp32s31_flash.py"));
+            for arg in std::env::args().skip(2).filter(|a| a.starts_with("--")) {
+                cmd.arg(arg);
+            }
+            let status = cmd.status()?;
+            if !status.success() {
+                return Err("esp32s31 flash failed".into());
+            }
+        }
+
+        // ------ Precursor hardware image configs --------
         Some("app-image") => {
             builder
                 .target_precursor(PRECURSOR_SOC_VERSION)
@@ -678,8 +744,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let bao1x_swap_pkgs = [].to_vec();
 
             builder.add_loader_feature("debug-print");
+            // Maps UART0 at 0xffcf0000 in the kernel's page table so the kernel
+            // can print before its platform init has run (see
+            // kernel/src/platform/esp32s31/uart.rs::early_putc).
+            builder.add_loader_feature("early-printk");
             builder.add_loader_feature("verilator-only");
-            // builder.add_kernel_feature("debug-print");
+            builder.add_kernel_feature("debug-print");
             // builder.add_kernel_feature("debug-swap-verbose");
 
             // builder.add_feature("quantum-timer");
@@ -992,6 +1062,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             builder.add_feature("swap");
 
             builder.add_loader_feature("debug-print");
+            // Maps UART0 at 0xffcf0000 in the kernel's page table so the kernel
+            // can print before its platform init has run (see
+            // kernel/src/platform/esp32s31/uart.rs::early_putc).
+            builder.add_loader_feature("early-printk");
             builder.add_kernel_feature("v2p");
             builder.target_bao1x_soc();
 
@@ -1026,6 +1100,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let bao_app_pkgs: Vec<&'static str> = [].to_vec();
 
             builder.add_loader_feature("debug-print");
+            // Maps UART0 at 0xffcf0000 in the kernel's page table so the kernel
+            // can print before its platform init has run (see
+            // kernel/src/platform/esp32s31/uart.rs::early_putc).
+            builder.add_loader_feature("early-printk");
             builder.add_kernel_feature("v2p");
             builder.add_kernel_feature("print-panics");
             builder.add_kernel_feature("debug-proc");
@@ -1094,6 +1172,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         elf.push("release");
         elf.push("primordial");
         let _ = dis::try_disassemble(&elf);
+    }
+
+    if build_esp32s31_boot0 {
+        // Build the second-stage stub and wrap it as an ESP image next to
+        // loader.bin/xous.img for the `esp32s31-flash` verb.
+        let status = std::process::Command::new("cargo")
+            .args([
+                "build",
+                "--release",
+                "--target",
+                TARGET_TRIPLE_RISCV32_KERNEL,
+                "--package",
+                "boot0",
+            ])
+            .status()?;
+        if !status.success() {
+            return Err("cargo build failed for boot0".into());
+        }
+        let elf = format!("target/{}/release/boot0", TARGET_TRIPLE_RISCV32_KERNEL);
+        // keep boot0.bin next to loader.bin/xous.img (the services target dir)
+        let bin = format!("target/{}/release/boot0.bin", TARGET_TRIPLE_RISCV32);
+        let esptool = std::env::var("ESP32S31_ESPTOOL").unwrap_or_else(|_| "esptool".into());
+        let status = std::process::Command::new(&esptool)
+            .args([
+                "--chip",
+                "esp32s31",
+                "elf2image",
+                "--flash-mode",
+                "dio",
+                "--flash-freq",
+                "40m",
+                "--flash-size",
+                "16MB",
+                "--use-segments",
+                "-o",
+                &bin,
+                &elf,
+            ])
+            .status()?;
+        if !status.success() {
+            return Err("esptool elf2image failed for boot0".into());
+        }
+        println!("boot0 image at {}", bin);
     }
 
     // the intent of this call is to check that crates we are sourcing from crates.io
@@ -1307,7 +1428,7 @@ fn get_flag(flag: &str) -> Result<Vec<String>, DynError> {
     Ok(list)
 }
 
-fn setup_curve25519_backend(features: &Vec<String>) {
+fn setup_curve25519_backend(features: &Vec<String>, task: Option<&str>) {
     // Determine workspace root (xtask assumed to be in subdir)
     let workspace_root = locate_workspace_root().expect("Failed to find workspace root");
     let config_path = workspace_root.join(".cargo/config.toml");
@@ -1315,8 +1436,16 @@ fn setup_curve25519_backend(features: &Vec<String>) {
     // assume that the system has the curve25519 accelerator if it's not the vexii-test config
     let has_accelerator = !features.contains(&"vexii-test".to_string());
 
-    // Desired cfg value
-    let desired_cfg = if has_accelerator {
+    // Desired cfg value. The ESP32-S31 has no curve25519 engine peripheral;
+    // use the portable serial-u32 software backend there.
+    let is_esp32s31 = features.contains(&"esp32s31".to_string())
+        || matches!(
+            task,
+            Some("esp32s31-image") | Some("esp32s31-flash") | Some("esp32s31-boot0")
+        );
+    let desired_cfg = if is_esp32s31 {
+        "curve25519_dalek_backend=\"u32_backend\""
+    } else if has_accelerator {
         "curve25519_dalek_backend=\"u32e_backend\""
     } else {
         "curve25519_dalek_backend=\"u32_backend\""

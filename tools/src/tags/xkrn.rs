@@ -80,9 +80,12 @@ impl XousArgument for XousKernel {
 
     fn finalize(&mut self, offset: usize) -> usize {
         self.load_offset = offset as u32;
+        // ESP32-S31: the kernel is identity-linked in HP-SRAM
+        // (0x2f030000) - translated fetches require the cached identity
+        // region.  Accept either the megapage-1023 link or the S31 link.
         assert!(
-            self.text_offset > 0xff00_0000,
-            "kernel text section is invalid: 0x{:08x} < 0xff000000 -- was it linked with a linker script?",
+            self.text_offset > 0xff00_0000 || self.text_offset == 0x5030_8000 || self.text_offset == 0x5030_8000,
+            "kernel text section is invalid: 0x{:08x} -- was it linked with a linker script?",
             self.text_offset
         );
 

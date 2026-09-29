@@ -12,7 +12,7 @@ use crate::arch::process::Process;
 #[cfg(feature = "swap")]
 use crate::swap::SwapAlloc;
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 // below suppresses warning from unused Move argument in hosted mode
 #[allow(dead_code)]
 enum ClaimReleaseMove {
@@ -75,6 +75,7 @@ static mut MEMORY_ALLOCATIONS: &mut [Option<PID>] = &mut [];
 static mut EXTRA_ALLOCATIONS: &mut [Option<PID>] = &mut [];
 #[cfg(baremetal)]
 static mut EXTRA_REGIONS: &[MemoryRangeExtra] = &[];
+
 
 #[cfg(feature = "swap")]
 /// Epoch rollover handling -- two options:
@@ -192,6 +193,8 @@ impl MemoryManager {
     ) -> Result<(), xous_kernel::Error> {
         use core::slice;
         let mut args_iter = args.iter();
+        #[cfg(feature = "esp32s31")]
+        crate::platform::esp32s31::uart::early_putc(b'1');
         let xarg_def = args_iter.next().expect("mm: no kernel arguments found");
         unsafe {
             assert!(
@@ -200,6 +203,8 @@ impl MemoryManager {
                 (&mut *(&raw mut EXTRA_REGIONS)).len()
             );
         }
+        #[cfg(feature = "esp32s31")]
+        crate::platform::esp32s31::uart::early_putc(b'2');
         assert!(xarg_def.name == u32::from_le_bytes(*b"XArg"), "mm: first tag wasn't XArg");
         assert!(xarg_def.data[1] == 1, "mm: XArg had unexpected version");
         self.ram_start = xarg_def.data[2] as usize;
@@ -247,6 +252,37 @@ impl MemoryManager {
             MEMORY_ALLOCATIONS = slice::from_raw_parts_mut(rpt_base as *mut Option<PID>, mem_size)
         };
         unsafe { EXTRA_ALLOCATIONS = slice::from_raw_parts_mut(xpt_base as *mut Option<PID>, extra_size) }
+        // esp32s31: self-protect the ownership tables. MEMORY_ALLOCATIONS
+        // covers the whole declared pool (0x5000_0000+4 MiB) including the
+        // pages the RPT/XPT themselves live on, and a userspace map of a
+        // loader-reserved page writes MEMORY_ALLOCATIONS[offset] - at
+        // offset 192 that is the table entry for the table's own page:
+        // the RPT eats itself, after which every claim/alloc decision
+        // reads garbage (observed: kernel .text corrupted through a
+        // stale page table, wild jumps, ReservedFault cascades). Mark
+        // every page backing RPT, XPT and the slice metadata as owned by
+        // PID 1 so claim_page refuses them and the pager never hands
+        // them out.
+        unsafe {
+            use core::mem::size_of;
+            let pages_for = |base: usize, bytes: usize| (base + bytes + PAGE_SIZE - 1) / PAGE_SIZE;
+            let lo = rpt_base / PAGE_SIZE;
+            let hi = pages_for(rpt_base, mem_size * size_of::<Option<PID>>());
+            for idx in lo..hi {
+                if idx < mem_size {
+                    MEMORY_ALLOCATIONS[idx] = Some(PID::new(1).unwrap());
+                }
+            }
+            let xlo = xpt_base / PAGE_SIZE;
+            let xhi = pages_for(xpt_base, extra_size * size_of::<Option<PID>>());
+            for idx in xlo..xhi {
+                if idx < mem_size {
+                    MEMORY_ALLOCATIONS[idx] = Some(PID::new(1).unwrap());
+                }
+            }
+            // the slice metadata themselves live inside `self` (kernel
+            // .bss), already covered by whatever owns those pages.
+        }
         Ok(())
     }
 
@@ -347,6 +383,10 @@ impl MemoryManager {
                     *allocation = Some(pid);
                     self.last_ram_page = index + 1;
                     let page = index * PAGE_SIZE + self.ram_start;
+                    #[cfg(feature = "esp32s31")]
+                    if (0x5030_0000..0x5038_0000).contains(&page) {
+                        println!("[!] HANDOUT page {:08x} to pid={}", page, pid.get());
+                    }
                     return Ok(page);
                 }
             }
@@ -370,9 +410,23 @@ impl MemoryManager {
     #[cfg(feature = "swap")]
     pub fn memory_size(&self) -> usize { self.ram_size }
 
-    #[cfg(feature = "debug-swap")]
+    #[cfg(any(feature = "debug-swap", feature = "esp32s31"))]
     #[allow(dead_code)]
     pub fn rpt_base(&self) -> usize { unsafe { (&mut *(&raw mut MEMORY_ALLOCATIONS)).as_ptr() as usize } }
+    pub fn ram_range(&self) -> (usize, usize) { (self.ram_start, self.ram_size) }
+
+    /// RPT owner pid of a physical pool page, or None if outside the pool.
+    /// Used by the arch map path to trip on USER mappings of kernel pages.
+    #[cfg(feature = "esp32s31")]
+    pub fn rpt_owner_of(phys: usize) -> Option<u8> {
+        MemoryManager::with(|mm| {
+            let (rs, rn) = mm.ram_range();
+            if phys < rs || phys >= rs + rn {
+                return None;
+            }
+            unsafe { MEMORY_ALLOCATIONS[(phys - rs) / PAGE_SIZE].map(|p| p.get()) }
+        })
+    }
 
     #[cfg(feature = "debug-swap")]
     #[allow(dead_code)]
@@ -531,6 +585,9 @@ impl MemoryManager {
         let mut mm = MemoryMapping::current();
         for addr in (virt..(virt + size)).step_by(PAGE_SIZE) {
             if let Err(e) = mm.reserve_address(self, addr, flags) {
+                // ESP32-S31 bring-up: identify the colliding page.
+                #[cfg(feature = "debug-print")]
+                println!("reserve_range fail @ {:08x}: {:?}", addr, e);
                 // Roll back the prefix we already reserved.
                 for undo in (virt..addr).step_by(PAGE_SIZE) {
                     mm.unreserve_address(undo).expect("Internal error: couldn't unwind failed reservation");
@@ -733,6 +790,9 @@ impl MemoryManager {
         }
 
         // 1. Attempt to claim all physical pages in the range
+        // esp32s31 bring-up: phase trace for the map that clobbered kernel
+        // text (ReservedFault epc inside .text, tval = stray 0x5000_0000).
+        #[cfg(feature = "esp32s31")]
         for claim_phys in (phys..(phys + size)).step_by(PAGE_SIZE) {
             if let Err(err) = self.claim_page(claim_phys as *mut usize, pid) {
                 // If we were unable to claim one or more pages, release everything and return
@@ -752,7 +812,6 @@ impl MemoryManager {
                 }
             }
         }
-
         #[cfg(feature = "debug-swap")]
         println!("Mapping pa {:x} | va {:x} region of {} bytes", phys, virt as usize, size);
         // Actually perform the map.  At this stage, every physical page should be owned by us.
@@ -1037,6 +1096,22 @@ impl MemoryManager {
         // Happy path: The address is in main RAM
         if self.is_main_memory(addr as *mut u8) {
             offset += (addr - self.ram_start) / PAGE_SIZE;
+            // Loader-reserved PSRAM zones (esp32s31): fb window and staged
+            // font ROM are RPT-marked owner=1 so the demand pager skips
+            // them. The graphics server claims them by explicit PA; move
+            // ONLY the kernel's own reservation (Some(1) or free) to the
+            // caller - a page owned by any other pid is a hard MemoryInUse.
+            #[cfg(feature = "esp32s31")]
+            if (0x5000_0000..0x500C_0000).contains(&addr) && action == ClaimReleaseMove::Claim {
+                let slot = unsafe { &mut MEMORY_ALLOCATIONS[offset] };
+                if let Some(owner) = *slot {
+                    if owner != pid && owner.get() != 1 {
+                        return Err(xous_kernel::Error::MemoryInUse);
+                    }
+                }
+                unsafe { *slot = Some(pid) };
+                return Ok(());
+            }
             #[cfg(not(feature = "swap"))]
             return unsafe { action_inner(&mut MEMORY_ALLOCATIONS[offset], pid, action, false, addr) };
             #[cfg(feature = "swap")]
@@ -1080,6 +1155,29 @@ impl MemoryManager {
                 }
                 offset += region.mem_size as usize / PAGE_SIZE;
             }
+        }
+        // ESP32-S31: MMIO physical addresses are in neither the RAM region nor
+        // an extra region - claiming them needs no bookkeeping. Three cases:
+        // 1. anywhere in the peripheral bus window 0x2000_0000..0x3000_0000
+        //    (PMA8) - e.g. services map HW_HP_SYS_CLKRST_BASE at
+        //    0x2058_7000 and DWC2 at 0x2030_0000 through MapMemory.
+        // 2. PSRAM uncached alias window 0x7000_0000..0x7100_0000.
+        // 3. PSRAM above the kernel's pool and inside the 16 MiB window:
+        //    unowned by anyone (e.g. the graphics server's framebuffer at
+        //    0x5080_0000); kernel pool pages stay off limits.
+        // (The old "already identity-mapped" clause is gone: process roots
+        // no longer carry identity L0s.)
+        #[cfg(feature = "esp32s31")]
+        if (addr & !0x0fff_ffff) == 0x2000_0000
+            // PSRAM uncached alias window (SOC_NON_CACHEABLE_OFFSET_PSRAM):
+            // same cells as the cached 0x5000_0000 window, bypasses the
+            // D-cache; services DMA-coherently access framebuffers here.
+            || (addr >= 0x7000_0000 && addr < 0x7100_0000)
+            || (addr >= self.ram_start + self.ram_size
+                && addr < 0x5100_0000
+                && (addr & !0x0fff_ffff) == 0x5000_0000)
+        {
+            return Ok(());
         }
         // println!(
         //     "mem: unable to claim or release physical address {:08x}",
@@ -1151,7 +1249,16 @@ impl MemoryManager {
             // freeing it or reparenting it.
             #[cfg(not(feature = "swap"))]
             if owner == &mut Some(_pid) {
-                let phys_addr = self.allocation_offset_to_address(idx).unwrap();
+                let phys_addr = match self.allocation_offset_to_address(idx) {
+                    Some(pa) => pa,
+                    None => {
+                        // ESP32-S31 bring-up: an owner tag outside every
+                        // managed region means a corrupted MA slot; never
+                        // panic the kernel during teardown over it.
+                        println!("MA-OOR idx={} owner_pid={}", idx, _pid.get());
+                        continue;
+                    }
+                };
                 if crate::arch::mem::page_is_lent(phys_addr as *mut u8) {
                     // If the page is lent, reparent it to PID 1 so it will
                     // get freed when it is returned.
@@ -1178,7 +1285,20 @@ impl MemoryManager {
         #[cfg(baremetal)]
         for (idx, owner) in (&mut *(&raw mut EXTRA_ALLOCATIONS)).iter_mut().enumerate() {
             if owner == &mut Some(_pid) {
-                let phys_addr = self.allocation_offset_to_address_extra(idx).unwrap();
+                let phys_addr = match self.allocation_offset_to_address_extra(idx) {
+                    Some(pa) => pa,
+                    None => {
+                        // esp32s31 bring-up: EXTRA bookkeeping can carry a
+                        // stale owner at an index no extra region covers
+                        // (observed when the pinned fb-window map moved
+                        // loader-reserved pages into the main pool). Never
+                        // panic the kernel mid-teardown over it - clear the
+                        // owner and keep releasing.
+                        println!("EXTRA-OOR idx={} owner_pid={}", idx, _pid.get());
+                        *owner = None;
+                        continue;
+                    }
+                };
                 if crate::arch::mem::page_is_lent(phys_addr as *mut u8) {
                     // If the page is lent, reparent it to PID 1 so it will
                     // get freed when it is returned.

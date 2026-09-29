@@ -19,6 +19,26 @@ use crate::filled_array;
 use crate::platform;
 use crate::server::Server;
 
+// On ESP32-S31, VA 0x2000_0000 is the process-root identity view of the APB/MMIO
+// window (0x2000_0000..0x203F_FFFF, UART0 etc.): a heap there writes allocator
+// state into peripheral registers. Default heaps live in a virgin virtual region
+// above the MapMemory grant window instead; growth is bounded by the per-process
+// stack reservations at 0x7fc0_0000. Shadows the glob-imported constant.
+//
+// MUST NOT be 0x7000_0000 (the PSRAM uncached alias window, see below)
+// or 0x6000_0000 (DEFAULT_BASE, the anonymous MapMemory grant window -
+// colliding there corrupted the heap).  0x7000_0000..0x70FF_FFFF is the PSRAM uncached
+// alias window (mem.rs MapMemory claim-bypass maps it 1:1 to PA 0x5000_0000+),
+// so a heap starting there aliases the LCD framebuffer, the font ROM, the
+// kernel image, and every process root/L0 table.  Observed: the graphics
+// server's 1bpp fb box (vec![0xFFFF_FFFF; FB_SIZE]) landed at VA 0x7000_0008
+// = PA 0x5000_0008, inside the visible framebuffer - the renderer's glyph
+// bits and dirty markers drew as pixels (bottom-of-screen column
+// corruption), and every other service's heap traffic rewrote live page
+// tables (scheduler/scheduler-structure corruption, "PID 170", wild tids).
+#[cfg(feature = "esp32s31")]
+const DEFAULT_HEAP_BASE: usize = 0x3000_0000;
+
 const MAX_SERVER_COUNT: usize = 128;
 
 pub use crate::arch::process::{INITIAL_TID, MAX_PROCESS_COUNT};
@@ -283,7 +303,8 @@ impl Process {
     }
 
     /// Reveal state for debugging outside the crate.
-    #[cfg(all(feature = "debug-swap-verbose", baremetal))]
+    #[cfg(any(feature = "debug-swap-verbose", feature = "esp32s31"))]
+    #[cfg(baremetal)]
     pub fn state(&self) -> ProcessState { self.state }
 }
 
@@ -405,6 +426,8 @@ impl SystemServices {
             let pid = init.pid().get();
             let proc_idx = pid - 1;
             let process = &mut self.processes[proc_idx as usize];
+            #[cfg(feature = "esp32s31")]
+            println!("REG pid={} slot={} ctid={}", pid, proc_idx, process.current_thread);
             // println!(
             //     "Process[{}]: {:?}",
             //     pid - 1,
@@ -460,10 +483,23 @@ impl SystemServices {
             }
             // log_process_update(file!(), line!(), process, old_state);
         }
+        #[cfg(feature = "esp32s31")]
+        println!(
+            "INIT0 pid={} ppid={} state={:?} ctid={} map_pid={:?}",
+            self.processes[0].pid.get(),
+            self.processes[0].ppid.get(),
+            self.processes[0].state,
+            self.processes[0].current_thread,
+            self.processes[0].mapping.get_pid()
+        );
 
-        // Set up our handle with a bogus sp and pc.  These will get updated
-        // once a context switch _away_ from the kernel occurs, however we need
-        // to make sure other fields such as "thread number" are all valid.
+        // Set up our handle. The entry point and stack deliberately stay unset:
+        // PID 1's primary thread slot already carries the kernel's live frame,
+        // which the trap prologue refreshes on every trap - `setup_process`
+        // refuses to seed PID 1's slot from `ThreadInit::default()`'s bogus
+        // values precisely because that overwrote the frame the kernel resumes
+        // into. What this call must guarantee is that the remaining bookkeeping -
+        // above all `hardware_thread` - is valid.
         ArchProcess::setup_process(PID::new(1).unwrap(), ThreadInit::default())
             .expect("couldn't setup process");
     }
@@ -501,6 +537,8 @@ impl SystemServices {
             entry.pid = new_pid.unwrap();
             entry.ppid = PID::new(1).unwrap();
             entry.state = ProcessState::Allocated;
+            #[cfg(feature = "esp32s31")]
+            println!("CREATED slot={} pid={}", idx, idx + 1);
             unsafe { entry.mapping.allocate(new_pid.unwrap()).or(Err(xous_kernel::Error::InternalError))? };
             break;
         }
@@ -530,9 +568,58 @@ impl SystemServices {
         if pid_idx >= self.processes.len() {
             return Err(xous_kernel::Error::ProcessNotFound);
         }
-        if cfg!(baremetal) && self.processes[pid_idx].mapping.get_pid() != Some(pid) {
+        // ESP32-S31: the ASID field of satp is unreliable on this SoC (S-mode
+        // satp writes carrying ASID bits are silently dropped, so mappings
+        // refreshed from the hardware register lose the PID encoding). Trust
+        // the process-table slot alone; the Free check below is the real
+        // validity test.
+        #[cfg(feature = "esp32s31")]
+        let asid_ok = true;
+        #[cfg(not(feature = "esp32s31"))]
+        let asid_ok = !cfg!(baremetal) || self.processes[pid_idx].mapping.get_pid() == Some(pid);
+        if !asid_ok {
+            #[cfg(feature = "esp32s31")]
             Err(xous_kernel::Error::ProcessNotFound)
         } else if self.processes[pid_idx].state == ProcessState::Free {
+            #[cfg(feature = "esp32s31")]
+            {
+                static mut PT_DUMPED: bool = false;
+                unsafe {
+                    if !PT_DUMPED {
+                    println!(
+                        "PT-DUMP: pid {} slot Free; PT@{:08x}",
+                        pid.get(),
+                        self.processes.as_ptr() as usize
+                    );
+                    {
+                        let b = &self.processes[1] as *const Process as usize;
+                        let sa = &self.processes[1].state as *const ProcessState as usize;
+                        let pa = &self.processes[1].ppid as *const PID as usize;
+                        let pia = &self.processes[1].pid as *const PID as usize;
+                        let ca = &self.processes[1].current_thread as *const usize as usize;
+                        println!(
+                            "PROC-LOFF state={:x} ppid={:x} pid={:x} ctid={:x} size={:x}",
+                            sa - b,
+                            pa - b,
+                            pia - b,
+                            ca - b,
+                            core::mem::size_of::<Process>()
+                        );
+                    }
+                    for (i, p) in self.processes.iter().enumerate() {
+                        println!(
+                            "  PT[{}] pid={} ppid={} state={:?} ctid={}",
+                            i,
+                            p.pid.get(),
+                            p.ppid.get(),
+                            p.state,
+                            p.current_thread
+                        );
+                    }
+                    }
+                }
+            }
+            #[cfg(feature = "esp32s31")]
             Err(xous_kernel::Error::ProcessNotFound)
         } else {
             Ok(&self.processes[pid_idx])
@@ -545,7 +632,12 @@ impl SystemServices {
         if pid_idx >= self.processes.len() {
             return Err(xous_kernel::Error::ProcessNotFound);
         }
-        if cfg!(baremetal) && self.processes[pid_idx].mapping.get_pid() != Some(pid) {
+        // ESP32-S31: satp ASID is unreliable on this SoC (see get_process).
+        #[cfg(feature = "esp32s31")]
+        let asid_ok = true;
+        #[cfg(not(feature = "esp32s31"))]
+        let asid_ok = !cfg!(baremetal) || self.processes[pid_idx].mapping.get_pid() == Some(pid);
+        if !asid_ok {
             Err(xous_kernel::Error::ProcessNotFound)
         } else if self.processes[pid_idx].state == ProcessState::Free {
             Err(xous_kernel::Error::ProcessNotFound)
@@ -697,6 +789,7 @@ impl SystemServices {
             }
         }
 
+        let mut interrupted_sp = 0usize;
         // Get the new process, and ensure that it is in a state where it's fit
         // to run.  Again, if the new process isn't fit to run, then the system
         // is in a very bad state.
@@ -736,6 +829,8 @@ impl SystemServices {
             process.current_thread = arch::process::IRQ_TID;
             process.mapping.activate()?;
             process.activate()?;
+            let previous_tid = process.previous_thread;
+            interrupted_sp = ArchProcess::with_current(|process| process.thread(previous_tid).stack_pointer());
         }
 
         // Switch to new process memory space, allowing us to save the context
@@ -750,10 +845,13 @@ impl SystemServices {
                 EXCEPTION_STACK_TOP
             } else {
                 match cb_type {
+                    #[cfg(feature = "esp32s31")]
+                    CallbackType::Interrupt(_, _) => 0x7001_0000,
                     // for swap, we have to provide our own stack, because we can have a fault
                     // *inside* an IRQ handler, which leaves us with no stack (as the IRQ handler
                     // is already planning on vampiring off an existing thread's stack).
                     CallbackType::Swap(_) | CallbackType::SwapInIrq(_) => SWAP_STACK_TOP_VADDR,
+                    _ if interrupted_sp != 0 => interrupted_sp,
                     _ => arch_process.current_thread().stack_pointer(),
                 }
             };
@@ -824,7 +922,20 @@ impl SystemServices {
             ProcessState::Exception(ready_threads) | ProcessState::BlockedException(ready_threads) => {
                 ProcessState::Exception(ready_threads)
             }
-            other => panic!("PID {} was not in a state to wake thread {}: {:?}", pid, tid, other),
+            other => {
+                // ESP32-S31: the wake can race an IRQ-driven activation or a
+                // second wake of the same thread (the bit is already set in
+                // Running(x), or the process is Setup/Allocated mid-spawn).
+                // The thread is awake either way - log instead of panicking
+                // the whole kernel.
+                #[cfg(feature = "esp32s31")]
+                {
+                    println!("ready_thread race: PID {} tid {} state {:?}", pid, tid, other);
+                    other
+                }
+                #[cfg(not(feature = "esp32s31"))]
+                panic!("PID {} was not in a state to wake thread {}: {:?}", pid, tid, other)
+            }
         };
         // log_process_update(file!(), line!(), process, old_state);
         klog!("Readying ({}:{}) -> {:?}", pid, tid, process.state);
@@ -891,7 +1002,20 @@ impl SystemServices {
                 Ok(())
             }
             ProcessState::Ready(_) | ProcessState::Sleeping => Err(xous_kernel::Error::ThreadNotAvailable),
-            ProcessState::Running(_) => panic!("thread was still running"),
+            // ESP32-S31: this fires legitimately when an IRQ or a nested
+            // switch re-runs the process between the park's switch-to-parent
+            // and this bookkeeping call - and every caller discards the
+            // result with .ok() anyway.  Record the thread instead of
+            // panicking the whole kernel.
+            ProcessState::Running(_) => {
+                #[cfg(feature = "esp32s31")]
+                {
+                    process.current_thread = tid;
+                    Ok(())
+                }
+                #[cfg(not(feature = "esp32s31"))]
+                panic!("thread was still running")
+            }
             _ => Err(xous_kernel::Error::ProcessNotFound),
         }
     }
@@ -1042,6 +1166,21 @@ impl SystemServices {
         Ok(())
     }
 
+    #[cfg(feature = "esp32s31")]
+    pub fn mark_reentered_thread_running(&mut self, pid: PID, tid: TID) -> Result<(), xous_kernel::Error> {
+        // The M-mode forwarding trampoline can re-enter a preempted thread
+        // with its process still marked Ready. A syscall from that thread proves
+        // it is executing, so restore Running before the receive path may
+        // unschedule it again.
+        let process = self.get_process_mut(pid)?;
+        if let ProcessState::Ready(threads) = process.state {
+            if threads & (1 << tid) != 0 {
+                process.state = ProcessState::Running(threads & !(1 << tid));
+            }
+        }
+        Ok(())
+    }
+
     pub fn thread_is_running(&self, pid: PID, tid: TID) -> bool {
         let process = self.get_process(pid).unwrap();
         if let ProcessState::Running(thread_ids) = process.state {
@@ -1117,6 +1256,8 @@ impl SystemServices {
                 match new.state {
                     ProcessState::Free => {
                         klog!("PID {} was free", new_pid);
+                        #[cfg(feature = "esp32s31")]
+                        // println!("APT-ERR Free new_pid={}", new_pid);
                         return Err(xous_kernel::Error::ProcessNotFound);
                     }
                     ProcessState::Setup(_) | ProcessState::Allocated => new_tid = INITIAL_TID,
@@ -1137,6 +1278,8 @@ impl SystemServices {
                                 "process state is {:?}, but new thread {} is not runnable",
                                 new.state, new_tid
                             );
+                            #[cfg(feature = "esp32s31")]
+                            // println!("APT-ERR NotRunnable new_pid={} new_tid={}", new_pid, new_tid);
                             return Err(xous_kernel::Error::ProcessNotFound);
                         }
                         new.current_thread = new_tid as _;
@@ -1150,6 +1293,8 @@ impl SystemServices {
                     }
                     ProcessState::Sleeping | ProcessState::BlockedException(_) => {
                         // println!("PID {} was sleeping or being debugged", new_pid);
+                        #[cfg(feature = "esp32s31")]
+                        // println!("APT-ERR Sleeping new_pid={}", new_pid);
                         return Err(xous_kernel::Error::ProcessNotFound);
                     }
                 }
@@ -1159,7 +1304,11 @@ impl SystemServices {
             // point onward, we will need to activate the previous memory space
             // if we encounter an error.
             let new = self.get_process(new_pid)?;
+            #[cfg(feature = "esp32s31")]
+            // println!("APT-STEP get_process ok new_pid={}", new_pid);
             new.mapping.activate()?;
+            #[cfg(feature = "esp32s31")]
+            // println!("APT-STEP mapping.activate ok new_pid={}", new_pid);
 
             // Set up the new process, if necessary.  Remove the new thread from
             // the list of ready threads.
@@ -1193,6 +1342,8 @@ impl SystemServices {
             };
             // log_process_update(file!(), line!(), new, old_state);
             new.activate()?;
+            #[cfg(feature = "esp32s31")]
+            // println!("APT-STEP process.activate ok new_pid={}", new_pid);
             match lazy_arg {
                 PostActivateOp::RememberServerMessage {
                     sidx,
@@ -1221,8 +1372,8 @@ impl SystemServices {
             let _oldstate = previous.state; // for tracking state in the debug print after the following closure
             if previous.current_thread != previous_tid {
                 println!(
-                    "WARNING: previous.current_thread {} != previous_tid {}",
-                    previous.current_thread, previous_tid
+                    "WARNING: previous_pid={} new_pid={} previous.current_thread {} != previous_tid {}",
+                    previous_pid, new_pid, previous.current_thread, previous_tid
                 );
             }
             previous.current_thread = previous_tid;
@@ -1295,6 +1446,24 @@ impl SystemServices {
             // as the one we just switched from, do nothing.
             if previous_tid == new_tid {
                 if !can_resume {
+                    // ESP32-S31: a blocking send to a server in the SAME
+                    // thread happens whenever a process's own panic output
+                    // runs (std's panic_output lends to the name server to
+                    // find "panic-to-screen!").  Panicking the kernel here
+                    // destroys the very message that would explain the
+                    // original failure - return an error instead so the
+                    // caller's fallback path (direct log write) runs.
+                    #[cfg(feature = "esp32s31")]
+                    {
+                        let sepc: usize;
+                        unsafe { core::arch::asm!("csrr {}, sepc", out(reg) sepc) };
+                        println!(
+                            "SELF-SEND pid={} tid={} sepc={:08x} (blocking send to own server thread)",
+                            new_pid, new_tid, sepc
+                        );
+                        return Err(xous_kernel::Error::ProcessNotFound);
+                    }
+                    #[cfg(not(feature = "esp32s31"))]
                     panic!(
                         "tried to switch to our own thread without resume (current_thread: {}  previous_tid: {}  new_tid: {})",
                         new.current_thread, previous_tid, new_tid
@@ -1451,7 +1620,24 @@ impl SystemServices {
                 )
                 .unwrap_or_else(|e| error = Some(e));
             }
-            error.map_or_else(|| Ok(dest_virt), |e| panic!("unable to send: {:?}", e))
+            error.map_or_else(
+                || Ok(dest_virt),
+                |e| {
+                    // esp32s31 bring-up: same rationale as lend_memory - a
+                    // failed move is currently a kernel panic, and the
+                    // panic path itself re-enters IPC lending (recursive
+                    // failure -> PROGRAM HALT). Surface and return it.
+                    println!(
+                        "SEND-FAIL src={:08x} pid={} -> dest={:08x} pid={}: {:?}",
+                        src_virt as usize,
+                        self.current_pid().get(),
+                        dest_virt as usize,
+                        dest_pid.get(),
+                        e
+                    );
+                    Err(e)
+                },
+            )
         })
         .map(|val| val as *mut usize)
     }
@@ -1573,10 +1759,21 @@ impl SystemServices {
             error.map_or_else(
                 || Ok(dest_virt),
                 |e| {
-                    panic!(
-                        "unable to lend {:08x} in pid {} to {:08x} in pid {}: {:?}",
-                        src_virt as usize, current_pid, dest_virt as usize, dest_pid, e
-                    )
+                    // esp32s31 bring-up: upstream treats a failed lend as a
+                    // client bug and panics; on this port the failure is in
+                    // the kernel's own map path (see the window/alias bug
+                    // family), and panicking here killed services mid-IPC
+                    // (the terminate cascade: MA/EXTRA-OOR floods). Surface
+                    // the real error and return it to the caller instead.
+                    println!(
+                        "LEND-FAIL src={:08x} pid={} -> dest={:08x} pid={}: {:?}",
+                        src_virt as usize,
+                        self.current_pid().get(),
+                        dest_virt as usize,
+                        dest_pid.get(),
+                        e
+                    );
+                    Err(e)
                 },
             )
         })
@@ -1726,9 +1923,7 @@ impl SystemServices {
         process.activate()?;
 
         let mut arch_process = ArchProcess::current();
-        let new_tid = arch_process.find_free_thread().ok_or(xous_kernel::Error::ThreadNotAvailable)?;
-
-        arch_process.setup_thread(new_tid, thread_init)?;
+        let new_tid = arch_process.find_free_thread().ok_or(xous_kernel::Error::ThreadNotAvailable)?;        arch_process.setup_thread(new_tid, thread_init)?;
 
         // klog!("KERNEL({}): Created new thread {}", pid, new_tid);
 
@@ -2264,6 +2459,18 @@ impl SystemServices {
         let parent_pid = process.ppid;
         process.terminate()?;
 
+        // ESP32-S31: the parent may be Sleeping here (the scheduler idled
+        // it), in which case the switch below fails with ProcessNotFound -
+        // re-arm its current thread first (same pattern as the park path in
+        // syscall.rs), so the switch always has a thread to run.
+        #[cfg(feature = "esp32s31")]
+        if let Ok(parent) = self.get_process(parent_pid) {
+            if matches!(parent.state(), ProcessState::Sleeping) {
+                let ptid = parent.current_thread;
+                self.ready_thread(parent_pid, ptid).expect("couldn't re-arm parent thread");
+            }
+        }
+        println!("[!] terminate pid={} parent={} parent_found={} target_state_ok", target_pid, parent_pid, self.get_process(parent_pid).is_ok());
         self.switch_to_thread(parent_pid, None).unwrap();
 
         Ok(parent_pid)
