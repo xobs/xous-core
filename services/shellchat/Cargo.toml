@@ -87,6 +87,7 @@ tracing-subscriber = { version = "0.3.11", optional = true }
 
 # for rustls testing
 tls = { path = "../../libs/tls", optional = true }
+telegram = { path = "../telegram" }
 url = { version = "2.3.1", optional = true }
 # for testing ring math functions
 # note requirement for patch to xous-ring in workspace Cargo.toml

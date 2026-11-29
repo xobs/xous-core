@@ -581,6 +581,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Network: S31 integrated WiFi + DNS.
             builder.add_service("net", LoaderRegion::Flash);
             builder.add_service("dns", LoaderRegion::Flash);
+            builder.add_service("telegram-kv", LoaderRegion::Flash);
+            builder.add_service("telegram", LoaderRegion::Flash);
+            builder.add_feature("telegram-kv/esp32s31");
             builder.add_feature("net/esp32s31");
             builder.add_feature("shellchat/simple-tls");
             builder.add_feature("shellchat/websocket");

@@ -1,0 +1,31 @@
+[package]
+name = "mtproto"
+version = "0.1.0"
+edition = "2021"
+description = "Host-testable MTProto cryptography and TL serialization"
+
+[dependencies]
+aes = { version = "0.8.4", default-features = false }
+cipher = { version = "0.4.4", default-features = false }
+sha1 = { version = "0.10.6", default-features = false }
+sha2 = { version = "0.10.8", default-features = false }
+num-bigint = { version = "0.4.4", default-features = false }
+num-traits = { version = "0.2.14", default-features = false }
+rand_core = { version = "0.6.4", default-features = false }
+subtle = { version = "2.5.0", default-features = false }
+miniz_oxide = { version = "0.8.8", default-features = false, features = ["with-alloc"] }
+log = { version = "0.4.14", optional = true }
+pbkdf2 = { version = "0.12.2", default-features = false, features = ["hmac"] }
+
+[dev-dependencies]
+hex = "0.4.3"
+rand = "0.8.5"
+
+[features]
+default = []
+std = ["num-bigint/std"]
+trace = ["log"]
+full-schema = []
+
+[lib]
+test = true

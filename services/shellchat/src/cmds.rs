@@ -151,6 +151,10 @@ mod jtag_cmd;
 use jtag_cmd::*;
 mod net_cmd;
 use net_cmd::*;
+#[cfg(feature = "esp32s31")]
+mod telegram_cmd;
+#[cfg(feature = "esp32s31")]
+use telegram_cmd::*;
 // The pddb management commands need the full PDDB client API (gen1/gen2);
 // on minimal targets like the ESP32-S31 the PDDB service is absent.
 #[cfg(not(feature = "esp32s31"))]
@@ -215,6 +219,8 @@ pub struct CmdEnv {
     #[cfg(not(feature = "esp32s31"))]
     jtag_cmd: JtagCmd,
     net_cmd: NetCmd,
+    #[cfg(feature = "esp32s31")]
+    telegram_cmd: TelegramCmd,
     #[cfg(not(feature = "esp32s31"))]
     pddb_cmd: PddbCmd,
     wlan_cmd: Wlan,
@@ -357,6 +363,8 @@ impl CmdEnv {
                 log::debug!("net");
                 NetCmd::new(&xns)
             },
+            #[cfg(feature = "esp32s31")]
+            telegram_cmd: TelegramCmd::new(&xns),
             #[cfg(not(feature = "esp32s31"))]
             pddb_cmd: {
                 log::debug!("pddb");
@@ -434,6 +442,8 @@ impl CmdEnv {
             #[cfg(not(feature = "esp32s31"))]
             &mut self.jtag_cmd,
             &mut self.net_cmd,
+            #[cfg(feature = "esp32s31")]
+            &mut self.telegram_cmd,
             #[cfg(not(feature = "esp32s31"))]
             &mut self.pddb_cmd,
             #[cfg(not(feature = "esp32s31"))]

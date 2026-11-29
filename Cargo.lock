@@ -9,6 +9,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f26201604c87b1e01bd3d98f8d5d9a8fcbb815e8cedb41ffccbeb4bf593a35fe"
 
 [[package]]
+name = "adler2"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
+
+[[package]]
 name = "aead"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4312,6 +4318,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "miniz_oxide"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316"
+dependencies = [
+ "adler2",
+]
+
+[[package]]
 name = "modals"
 version = "0.1.0"
 dependencies = [
@@ -4334,6 +4349,25 @@ dependencies = [
  "xous-api-names",
  "xous-api-ticktimer",
  "xous-ipc 0.10.12 (registry+https://github.com/rust-lang/crates.io-index)",
+]
+
+[[package]]
+name = "mtproto"
+version = "0.1.0"
+dependencies = [
+ "aes 0.8.4",
+ "cipher 0.4.4",
+ "hex 0.4.3",
+ "log",
+ "miniz_oxide 0.8.9",
+ "num-bigint",
+ "num-traits",
+ "pbkdf2",
+ "rand 0.8.5",
+ "rand_core 0.6.4",
+ "sha1",
+ "sha2 0.10.8",
+ "subtle",
 ]
 
 [[package]]
@@ -6402,6 +6436,7 @@ dependencies = [
  "rustls",
  "sha2 0.10.8",
  "spinor",
+ "telegram",
  "threadpool",
  "tls",
  "tracing",
@@ -6836,6 +6871,40 @@ name = "tap"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
+
+[[package]]
+name = "telegram"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "mtproto",
+ "num-derive 0.4.2",
+ "num-traits",
+ "rand_core 0.6.4",
+ "rkyv 0.8.8",
+ "telegram-kv",
+ "trng",
+ "xous 0.9.71 (registry+https://github.com/rust-lang/crates.io-index)",
+ "xous-api-log",
+ "xous-api-names",
+ "xous-api-ticktimer",
+ "xous-ipc 0.10.12 (registry+https://github.com/rust-lang/crates.io-index)",
+]
+
+[[package]]
+name = "telegram-kv"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "num-derive 0.4.2",
+ "num-traits",
+ "rkyv 0.8.8",
+ "spinor",
+ "xous 0.9.71 (registry+https://github.com/rust-lang/crates.io-index)",
+ "xous-api-log",
+ "xous-api-names",
+ "xous-ipc 0.10.12 (registry+https://github.com/rust-lang/crates.io-index)",
+]
 
 [[package]]
 name = "tempfile"
