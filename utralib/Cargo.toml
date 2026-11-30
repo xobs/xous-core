@@ -56,5 +56,8 @@ hosted-baosec = []
 artybio = []
 artyvexii = []
 
+# Espressif ESP32-S31 (Korvo-1 dev board)
+esp32s31 = []
+
 # Specify a Precusor default so that we can pass packaging CI tests.
 default = ["hosted"]

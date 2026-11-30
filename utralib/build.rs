@@ -98,7 +98,8 @@ fn main() {
         "atsama5d27",
         "bao1x",
         "artybio",
-        "artyvexii"
+        "artyvexii",
+        "esp32s31"
     );
 
     #[cfg(feature = "precursor")]
@@ -148,6 +149,11 @@ fn main() {
     let svd_filenames = vec!["artyvexii/soc.svd"];
     #[cfg(feature = "artyvexii")]
     let generated_filename = "src/generated/artyvexii.rs";
+
+    #[cfg(feature = "esp32s31")]
+    let svd_filenames = vec!["esp32s31/soc.svd"];
+    #[cfg(feature = "esp32s31")]
+    let generated_filename = "src/generated/esp32s31.rs";
 
     // ----- control file generation and rebuild sequence -----
     // check and see if the configuration has changed since the last build. This should be

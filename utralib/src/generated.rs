@@ -57,6 +57,13 @@ mod artyvexii;
 #[rustfmt::skip]
 pub use artyvexii::*;
 
+#[cfg(feature = "esp32s31")]
+#[rustfmt::skip]
+mod esp32s31;
+#[cfg(feature = "esp32s31")]
+#[rustfmt::skip]
+pub use esp32s31::*;
+
 // Hosted mode includes nothing, as it relies on the abstract host
 // architecture for I/O; so this file is empty when the "hosted"
 // configuration is selected and there are no corresponding "hosted"
