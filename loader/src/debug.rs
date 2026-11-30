@@ -26,6 +26,15 @@ impl Uart {
         };
         udma_uart.write(&buf);
     }
+
+    #[cfg(feature = "esp32s31")]
+    pub fn putc(&self, c: u8) {
+        let mut uart = CSR::new(utra::uart0::HW_UART0_BASE as *mut u32);
+        // Wait until the TX FIFO has space (STATUS.TXFIFO_CNT is 8 bits at [23:16],
+        // FIFO depth is 128 bytes on ESP32-class UARTs).
+        while uart.rf(utra::uart0::STATUS_TXFIFO_CNT) >= 128 {}
+        uart.wfo(utra::uart0::FIFO_TXFIFO_WR_BYTE, c as u32);
+    }
 }
 
 use core::fmt::{Error, Write};

@@ -593,11 +593,23 @@ fn copy_processes(cfg: &mut BootConfig, mut _fb: Option<&mut dyn FrameBuffer>) {
                             last_section_perfect_fit = bytes_remaining_in_vpage == bytes_to_copy;
                             if !section.no_copy() {
                                 unsafe {
-                                    memcpy(
-                                        top.add(dst_page_vaddr & (PAGE_SIZE - 1)),
-                                        src_paddr,
-                                        copyable_bytes,
-                                    );
+                                    let dst = top.add(dst_page_vaddr & (PAGE_SIZE - 1));
+                                    // ESP32-S31 bring-up: any write into the
+                                    // struct zone (args/processes/XPT/RPT live
+                                    // at 0x50ffa000+) destroys the staged XArg.
+                                    let dst_end = dst as usize + copyable_bytes;
+                                    if dst_end > 0x50ff_a000 && (dst as usize) < 0x5100_0000 {
+                                        println!(
+                                            "ZONE WRITE! dst={:08x}..{:08x} top={:08x} virt={:08x} off={:03x} extra={}",
+                                            dst as usize,
+                                            dst_end,
+                                            top as usize,
+                                            dst_page_vaddr,
+                                            dst_page_vaddr & (PAGE_SIZE - 1),
+                                            cfg.extra_pages
+                                        );
+                                    }
+                                    memcpy(dst, src_paddr, copyable_bytes);
                                     src_paddr = src_paddr.add(copyable_bytes);
                                 }
                             } else {
@@ -611,11 +623,15 @@ fn copy_processes(cfg: &mut BootConfig, mut _fb: Option<&mut dyn FrameBuffer>) {
                                 // grab a new page
                                 cfg.extra_pages += 1;
                                 top = cfg.get_top() as *mut u8;
-                                if bytes_to_copy < PAGE_SIZE {
-                                    // pre-zero out the page if the remaining data won't fill it.
-                                    unsafe {
-                                        bzero(top, top.add(PAGE_SIZE as usize));
-                                    }
+                                // Always pre-zero the freshly acquired page. A NOBITS
+                                // (.bss) section copies nothing, so it relies entirely on
+                                // this: zeroing only the page whose data doesn't fill it
+                                // left every interior .bss page at PSRAM power-on garbage
+                                // (0xaaaaaaaa). The graphics-server's 1bpp framebuffer is
+                                // XOR-blended, so the garbage showed up as the striped
+                                // bands below any text drawn past the first .bss page.
+                                unsafe {
+                                    bzero(top, top.add(PAGE_SIZE as usize));
                                 }
                             }
                         }
@@ -1174,12 +1190,38 @@ fn copy_processes(cfg: &mut BootConfig, mut _fb: Option<&mut dyn FrameBuffer>) {
             }
             TagType::XKrn => {
                 let prog = unsafe { &*(tag.data.as_ptr() as *const ProgramDescription) };
+                // ESP32-S31 bring-up: show both the raw payload and the
+                // struct view; the data/bss fields read as 0x0/0xADC000 in
+                // the failing boot while the payload carried 0x235c/0x1cc.
+                #[cfg(feature = "debug-print")]
+                {
+                    let raw = tag.data;
+                    println!(
+                        "XKrn prog: load={:x} text_off={:x} text_sz={:x} data_off={:x} data_sz={:x} bss={:x} entry={:x}",
+                        prog.load_offset, prog.text_offset, prog.text_size,
+                        prog.data_offset, prog.data_size, prog.bss_size, prog.entrypoint
+                    );
+                    println!(
+                        "XKrn raw payload @ {:x}: {:x?}",
+                        raw.as_ptr() as usize,
+                        &raw[..raw.len().min(12)]
+                    );
+                }
 
                 // TEXT SECTION
                 // Round it off to a page boundary
                 let load_size_rounded = (prog.text_size as usize + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
                 cfg.extra_pages += load_size_rounded / PAGE_SIZE;
-                let top = cfg.get_top();
+                // ESP32-S31: the kernel text+rodata are staged in HP-SRAM at
+                // 0x2f020000 (paired with the krn_l0 VA 0xffd00000 mapping in
+                // main.rs; execution is translated, never bare).  Budget:
+                // 0x18000 bytes - the data section starts at 0x2f038000.
+                let top = 0x2f02_0000 as *mut usize;
+                assert!(
+                    load_size_rounded <= 0x18000,
+                    "kernel text+rodata {:08x} exceeds HP-SRAM text budget 0x18000",
+                    load_size_rounded
+                );
                 println!("\n\nKernel top: {:x}, extra_pages: {:x}", top as u32, cfg.extra_pages);
                 unsafe {
                     // Copy the program to the target address, rounding it off to the load size.
@@ -1204,15 +1246,47 @@ fn copy_processes(cfg: &mut BootConfig, mut _fb: Option<&mut dyn FrameBuffer>) {
                     bzero(
                         top.add(prog.text_size as usize / size_of::<usize>()),
                         top.add(load_size_rounded as usize / size_of::<usize>()),
-                    )
+                    );
+
+                    // Verify the landed copy via an in-band read; the PSRAM
+                    // write path can land bursts at -8, in which case
+                    // rewrite at +8 so the bytes sit at the mapped address.
+                    let want = *(src_addr as *const u32);
+                    let got = *(top as *const u32);
+                    if got != want {
+                        println!(
+                            "    kernel copy verify failed ({:08x} != {:08x}), retrying at +8",
+                            got, want
+                        );
+                        memcpy(top.add(2), src_addr, prog.text_size as usize + 1);
+                        let got2 = *(top.add(2) as *const u32);
+                        println!("    retry readback {:08x} (want {:08x})", got2, want);
+                    }
                 };
 
                 // DATA SECTION
                 // Round it off to a page boundary
-                let load_size_rounded =
+                let mut load_size_rounded =
                     ((prog.data_size + prog.bss_size) as usize + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+                // ESP32-S31 bring-up: never let a poisoned data/bss size
+                // sweep gigabytes of PSRAM (the observed 0xADC000 zero-end
+                // overran into the args zone at 0x50ffa000+ and destroyed
+                // the staged XArg).
+                if load_size_rounded > 0x0040_0000 {
+                    println!(
+                        "SUSPECT kernel data+bss size {:08x} - clamping to data_size only ({:08x})",
+                        load_size_rounded, prog.data_size
+                    );
+                    load_size_rounded = (prog.data_size as usize + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+                }
                 cfg.extra_pages += load_size_rounded / PAGE_SIZE;
-                let top = cfg.get_top();
+                // The data section lives at the link.x RAM region origin
+                // (VA 0xffd80000, .data VMA), staged in PSRAM at 0x50328000 -
+                // the kernel's runtime heap/structures extend past .bss
+                // into the rest of the 64-page data mapping (see main.rs),
+                // so DATA stays in PSRAM; only TEXT moved to HP-SRAM.
+                let top = 0x5032_8000 as *mut usize;
+                cfg.kernel_data_top = top as usize;
                 unsafe {
                     // Copy the program to the target address, rounding it off to the load size.
                     let src_addr = cfg

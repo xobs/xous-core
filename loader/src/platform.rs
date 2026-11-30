@@ -8,6 +8,11 @@ mod bao1x;
 #[cfg(any(feature = "bao1x"))]
 pub use bao1x::*;
 
+#[cfg(feature = "esp32s31")]
+pub mod esp32s31;
+#[cfg(feature = "esp32s31")]
+pub use esp32s31::*;
+
 #[cfg(feature = "atsama5d27")]
 pub mod atsama5d27;
 #[cfg(feature = "atsama5d27")]

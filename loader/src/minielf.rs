@@ -168,8 +168,35 @@ impl MiniElf {
         let thread_address = allocator.alloc() as usize;
         println!("    Thread contexts @ {:08x}", thread_address);
         allocator.map_page(tt, thread_address, CONTEXT_OFFSET, FLG_R | FLG_W | FLG_VALID, pid);
+        #[cfg(feature = "fpu_enabled")]
+        {
+            let second = allocator.alloc() as usize;
+            allocator.map_page(tt, second, CONTEXT_OFFSET + PAGE_SIZE, FLG_R | FLG_W | FLG_VALID, pid);
+            #[cfg(feature = "swap")]
+            allocator.mark_as_wired(second);
+        }
         #[cfg(feature = "swap")]
         allocator.mark_as_wired(thread_address); // don't allow the thread contexts to be swapped in any process
+
+        // ESP32-S31: no identity maps are exported into process roots any
+        // more.  The kernel reaches its own text/data/trap-stack through the
+        // shared krn_l0 (root[1023], planted by main.rs and mirrored into
+        // every root), UART/CACHE_L1/SYSTIMER through the krn_l0 MMIO aliases
+        // (0xffe0_xxxx), and the XPRIV mailbox through the KVA L0 alias
+        // below.  Services map their own MMIO/DMA pages via MapMemory, which
+        // synthesizes private per-root L0s on demand.
+        #[cfg(feature = "esp32s31")]
+        unsafe {
+            let root_ptr = tt as *mut PageTable as *mut u32;
+            let pte = |pa: usize, flags: u32| -> u32 { (((pa >> 12) << 10) as u32) | flags };
+            // XPRIV mailbox alias: KVA L0 (L1[1022] child) entry 2 ->
+            // 0x2f06a000; the kernel irq shims run under any process.
+            let kva_e = root_ptr.add(1022).read_volatile();
+            if kva_e & 1 != 0 {
+                let kva = ((kva_e >> 10) << 12) as *mut u32;
+                kva.add(2).write_volatile(pte(0x2f060_000, 0xc7));
+            }
+        }
 
         // Allocate stack pages.
         println!("    Stack");
@@ -390,7 +417,9 @@ impl MiniElf {
                     pages_to_map -= 1;
                 }
             }
-            section_start_phys_offset += section.len(); // the length of the section on disk
+            if !section.no_copy() {
+                section_start_phys_offset += section.len(); // the length of the section on disk
+            }
 
             previous_addr = section.virt as usize + section.len();
             current_page_addr = previous_addr & !(PAGE_SIZE - 1);
@@ -570,7 +599,9 @@ impl MiniElf {
                     }
                 }
             }
-            section_offset += section.len();
+            if !section.no_copy() {
+                section_offset += section.len();
+            }
         }
     }
 }

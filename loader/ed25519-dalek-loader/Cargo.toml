@@ -70,3 +70,6 @@ simd_backend = ["curve25519-dalek-loader/simd_backend"]
 # add target specifiers for the loader
 precursor = ["sha2-loader/precursor"]
 renode = ["sha2-loader/renode"]
+# sha2-loader's esp32s31 feature selects the portable software implementation
+# (there is no Betrusted sha512 hardware engine on this SoC).
+esp32s31 = ["sha2-loader/esp32s31"]

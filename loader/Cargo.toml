@@ -14,9 +14,7 @@ unused_dependencies = "allow"
 [dependencies]
 xous = "0.9.71"
 ed25519-dalek-loader = { path = "ed25519-dalek-loader", default-features = false, optional = true }
-curve25519-dalek-loader = { path = "curve25519-dalek-loader", default-features = false, features = [
-    "u32e_backend",
-], optional = true }
+curve25519-dalek-loader = { path = "curve25519-dalek-loader", default-features = false, optional = true }
 ed25519-dalek-bao1x = { path = "../bao1x-boot/ed25519-dalek-bao1x", default-features = false, features = [
     "digest",
 ], optional = true }
@@ -81,6 +79,7 @@ precursor = [
     "utralib/precursor",
     "ed25519-dalek-loader/precursor",
     "curve25519-dalek-loader/precursor",
+    "curve25519-dalek-loader/u32e_backend",
     "resume",
     "secboot",
     "sha2-loader",
@@ -89,8 +88,30 @@ renode = [
     "utralib/renode",
     "ed25519-dalek-loader/renode",
     "curve25519-dalek-loader/renode",
+    "curve25519-dalek-loader/u32e_backend",
     "secboot",
     "sha2-loader",
+]
+# The crypto backends are target-name-keyed, but the "renode" backend selects
+# the portable software backend (fiat sha2 / u32 curve25519), which is what we
+# want on ESP32-S31 until/unless its hardware SHA/AES accelerators get drivers.
+# The esp32s31 features on the sub-crates are aliases for the same software
+# backend, but with the utralib target set to esp32s31 instead of renode.
+#
+# secboot is intentionally omitted: the Betrusted sigcheck path depends on the
+# sha512/keyrom/engine peripherals, which don't exist on the ESP32-S31.
+# Secure boot on this target should be built around the ESP32-S31's own ROM
+# secure-boot + flash encryption instead (M1 follow-up). Without secboot the
+# loader skips image signature validation.
+fpu_enabled = []
+esp32s31 = [
+    "fpu_enabled",
+    "utralib/esp32s31",
+    "ed25519-dalek-loader/esp32s31",
+    "curve25519-dalek-loader/esp32s31",
+    # portable software curve25519: the u32e_backend needs the Betrusted
+    # field25519 engine, which doesn't exist on the ESP32-S31
+    "curve25519-dalek-loader/u32_backend",
 ]
 bao1x = [
     "dep:aes",

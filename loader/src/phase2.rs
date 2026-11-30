@@ -103,7 +103,15 @@ pub fn phase_2(cfg: &mut BootConfig, env_variables: EnvVariables, mut _fb: Optio
                 + (((xkrn.data_size + xkrn.bss_size) as usize + PAGE_SIZE - 1) & !(PAGE_SIZE - 1));
             #[cfg(not(feature = "atsama5d27"))]
             {
-                xkrn.load(cfg, process_offset - load_size_rounded, 1);
+                // ESP32-S31: the kernel is linked at 0x2f030000; the
+                // loader copies it to its allocation and maps the linked
+                // VAs there - a consistent shifted-identity translation
+                // (VA 0x2f030846 -> PA 0x2f03e846) through the cached
+                // HP-SRAM region.
+                // ESP32-S31: identity in the PSRAM (VA = PA)
+                let dest = 0x5030_0000usize; // the data at the base, the text above
+                println!("Kernel mapping base: {:x} (phase1 data top {:x})", dest, cfg.kernel_data_top);
+                xkrn.load(cfg, dest, 1);
             }
             #[cfg(feature = "atsama5d27")]
             {
@@ -150,15 +158,74 @@ pub fn phase_2(cfg: &mut BootConfig, env_variables: EnvVariables, mut _fb: Optio
         println!("Kernel argument extents: {:x}", kernel_arg_extents);
         // this is just a manual sanity check, the actual limit varies depending on system config parameters
         assert!(kernel_arg_extents <= 0xD000, "Kernel init structures exceeded allocated region");
+        // ESP32-S31: stage the kernel structs (args, rpt, xpt) in PSRAM and
+        // map the kernel's argument VAs there.  S-mode cannot access the
+        // HP-SRAM (0x2f000000) on this chip - loads/stores are silently
+        // dropped or faulted by the APM - so the structs must live in PSRAM.
+        #[cfg(feature = "esp32s31")]
+        let krn_struct_pa = 0x5034_0000usize;
+        // ESP32-S31: encode the kernel's pid (1) in process[0]'s satp ASID
+        // field BEFORE staging - the kernel decodes
+        // pid = (satp >> 22) & 0x1FF and the image's process[0] tag carries
+        // ASID 0 (pid 0 -> PID::new(0) panic in
+        // SystemServices::init_from_memory).  phase1 has populated
+        // cfg.processes by now; processes 2+ already carry their pid from
+        // minielf/phase2 satp_val construction.
+        #[cfg(feature = "esp32s31")]
+        if !cfg.processes.is_empty() {
+            cfg.processes[0].satp |= 1 << 22;
+        }
+        #[cfg(feature = "esp32s31")]
+        unsafe {
+            // WORD-granular copy: the PSRAM window drops byte-granular
+            // stores (copy_nonoverlapping::<u8> left the destination as
+            // 0xaaaaaaaa filler with a few merged fragments, and the
+            // kernel then failed its XArg assert inside with_mut -> silent
+            // panic-hang after marker '2').  The phase1 text copy uses the
+            // same word path and lands; extents is page-aligned.
+            core::ptr::copy_nonoverlapping(
+                krn_struct_start as *const u32,
+                krn_struct_pa as *mut u32,
+                kernel_arg_extents / core::mem::size_of::<u32>(),
+            );
+        }
+        // ESP32-S31: the kargs PTEs (identity VA == PA == 0x5034_0000+ in
+        // the boot root's slot-320 child) were deleted 2026-10-27: nothing
+        // dereferences that VA range any more.  The kernel receives its
+        // args/processes/RPT/XPT pointers as KERNEL_ARGUMENT_VA
+        // (0xffc0_0000 + delta) via a0-a3 through the M handoff - those
+        // ride the krn_l0 init-region leaves (PA = krn_struct_start) in
+        // every root.  The staging copy at PA 0x5034_0000 still exists
+        // (the loader patches it bare in M-mode; see staged_ip and the
+        // "staged RPT marked" block in main.rs) but needs no PTEs.
+        #[cfg(not(feature = "esp32s31"))]
         for addr in (0..kernel_arg_extents).step_by(PAGE_SIZE as usize) {
-            cfg.map_page(
+            let pa = addr + krn_struct_start;
+            cfg.map_page_32(
                 satp,
-                addr + krn_struct_start,
+                pa,
                 addr + KERNEL_ARGUMENT_OFFSET,
                 FLG_R | FLG_W | FLG_VALID,
                 1 as XousPid,
             );
         }
+        // ESP32-S31: the HP-SRAM identity mapping (0x2f000000-0x2f060000
+        // VA==PA in the boot root) was deleted 2026-10-27.  It was a relic
+        // of the XIP era when the kernel was linked at 0x2f03_0000 and of
+        // handoff stubs that touched HP tables by identity VA.  The kernel
+        // now reaches its text/data/init through krn_l0 (last superpage)
+        // and its two HP touchpoints - thread contexts (0xff801000) and
+        // the XPRIV mailbox (0xff802000) - through the non-identity kva_l0
+        // aliases; M-mode code is untranslated.  A grep of kernel sources
+        // confirms no consumer of HP identity VAs remains.
+        // ESP32-S31: the peripheral identity map (0x2000_0000+ in the boot
+        // root) was deleted 2026-10-27.  The kernel reaches MMIO through
+        // last-superpage aliases only: the krn_l0 aliases 0xffe0_0000 UART0,
+        // 0xffe0_2000 CACHE_L1, and 0xffe0_4000 SYSTIMER (planted in loader
+        // main.rs, present in EVERY root). Services map their own MMIO
+        // windows via map_memory.  PMA entry 8 still gates the physical
+        // window; the old "every MMIO store faults" era predates the
+        // PMA4/8 entries.
         #[cfg(feature = "swap")]
         if SDBG && VDBG {
             // dumps the page with kernel struct data, so we can correlate offsets to data.
@@ -335,16 +402,17 @@ pub fn phase_2(cfg: &mut BootConfig, env_variables: EnvVariables, mut _fb: Optio
             println!();
         }
     }
-    #[cfg(feature = "early-printk")]
+    #[cfg(all(feature = "early-printk", not(feature = "esp32s31")))]
     {
         let tt_address = cfg.processes[1 as usize - 1].satp << 12;
         let root = unsafe { &mut *(tt_address as *mut crate::PageTable) };
 
         // map UART into kernel space for early debug in kernel (before platform init can be called)
         // use map_page_32 because we don't track this in the RPT.
+        let uart_base = utralib::HW_UART_BASE;
         cfg.map_page_32(
             root,
-            utralib::HW_UART_BASE,
+            uart_base,
             0xffcf0000, // canonical debug UART location according to the Xous memory map
             FLG_R | FLG_W | FLG_VALID | FLG_A | FLG_D,
             1, // Kernel is PID 1
@@ -479,6 +547,13 @@ impl ProgramDescription {
         // Allocate context for this process
         let thread_address = allocator.alloc() as usize;
         allocator.map_page(satp, thread_address, CONTEXT_OFFSET, FLG_R | FLG_W | FLG_VALID, pid as XousPid);
+        #[cfg(feature = "fpu_enabled")]
+        {
+            let second = allocator.alloc() as usize;
+            allocator.map_page(satp, second, CONTEXT_OFFSET + PAGE_SIZE, FLG_R | FLG_W | FLG_VALID, pid as XousPid);
+            #[cfg(feature = "swap")]
+            allocator.mark_as_wired(second);
+        }
         #[cfg(feature = "swap")]
         allocator.mark_as_wired(thread_address); // don't allow the process descriptor to be swapped in any process
 
@@ -487,7 +562,22 @@ impl ProgramDescription {
             if i == 0 {
                 // Pre-allocate the first stack offset, since it
                 // will definitely be used
-                let sp_page = allocator.alloc() as usize;
+                // ESP32-S31: keep the kernel stack in PSRAM as well - the
+                // HP-SRAM is not reliably readable/writable from S-mode.
+                #[cfg(feature = "esp32s31")]
+                let sp_page = if is_kernel { 0x5035_0000usize } else { allocator.alloc() as usize };
+                if sp_page == 0 && !is_kernel {
+                    // XXX the RPT tracker encodes "free" as 0, so alloc()
+                    // returns 0 on exhaustion. Mapping the stack's first
+                    // page to phys 0 produced the baffling
+                    // "couldn't reserve stack: ShareViolation" in kernel
+                    // setup. Fail loudly instead.
+                    println!(
+                        "PHASE2 FATAL: PSRAM page pool exhausted allocating stack for process {}",
+                        pid
+                    );
+                    return;
+                }
                 #[cfg(not(feature = "vexii-test"))]
                 allocator.map_page(
                     satp,
@@ -550,17 +640,49 @@ impl ProgramDescription {
         let rounded_data_bss = ((self.data_size + self.bss_size) as usize + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
 
         // let load_size_rounded = (self.text_size as usize + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        // ESP32-S31: translated instruction fetches are serviced by a
+        // non-coherent I-cache that reads RAM directly; the loader's RAM
+        // copy is cache-resident and never delivered.  Execute from the
+        // FLASH image instead (the vendor XIP model): self.load_offset is
+        // the kernel text's offset inside xous.img at flash 0x200000.
+        // ESP32-S31: the text executes from its HP-SRAM copy at
+        // 0x2f020000 (paired with the krn_l0 mapping in main.rs; note
+        // main.rs repoints every process root[1023] at the shared krn_l0,
+        // so these per-root map_page_32 entries end up orphaned - keep
+        // the base consistent with main.rs/phase1 regardless).
+        #[cfg(feature = "esp32s31")]
+        let text_pa_base = 0x2f02_0000usize;
+        #[cfg(not(feature = "esp32s31"))]
+        let text_pa_base = load_offset + rounded_data_bss;
+        #[cfg(feature = "esp32s31")]
+        println!(
+            "XIP text: VA {:08x}..{:08x} -> flash {:08x}",
+            self.text_offset as usize,
+            self.text_offset as usize + self.text_size as usize,
+            text_pa_base
+        );
         for offset in (0..self.text_size as usize).step_by(PAGE_SIZE) {
             if VDBG {
                 println!(
                     "   TEXT: Mapping {:08x} -> {:08x}",
-                    load_offset + offset + rounded_data_bss,
+                    text_pa_base + offset,
                     self.text_offset as usize + offset
                 );
             }
+            // Flash pages are not allocator-tracked RAM: write the PTE
+            // directly, skipping the region tracker.
+            #[cfg(feature = "esp32s31")]
+            allocator.map_page_32(
+                satp,
+                text_pa_base + offset,
+                self.text_offset as usize + offset,
+                flag_defaults | FLG_X | FLG_VALID,
+                pid as XousPid,
+            );
+            #[cfg(not(feature = "esp32s31"))]
             allocator.map_page(
                 satp,
-                load_offset + offset + rounded_data_bss,
+                text_pa_base + offset,
                 self.text_offset as usize + offset,
                 flag_defaults | FLG_X | FLG_VALID,
                 pid as XousPid,
@@ -577,6 +699,21 @@ impl ProgramDescription {
                     self.data_offset as usize + offset
                 );
             }
+            // ESP32-S31: the kernel is linked at the top of the address
+            // space (last superpage) but physically resides in PSRAM
+            // (data at 0x50328000; text at 0x2f020000 in HP-SRAM).
+            // Map the linked high VA (data_offset) to the PSRAM physical
+            // page the image was copied to, instead of the old identity
+            // (VA == PA) mapping.
+            #[cfg(feature = "esp32s31")]
+            allocator.map_page_32(
+                satp,
+                0x5032_8000usize + offset,
+                self.data_offset as usize + offset,
+                flag_defaults,
+                pid as XousPid,
+            );
+            #[cfg(not(feature = "esp32s31"))]
             allocator.map_page(
                 satp,
                 load_offset + offset,
@@ -591,6 +728,15 @@ impl ProgramDescription {
         process.entrypoint = self.entrypoint as usize;
         process.sp = stack_addr;
         process.env = 0;
-        process.satp = 0x8000_0000 | ((pid as usize) << 22) | (satp_address >> 12);
+        // Sv32: satp.MODE is bit 31 on every RV32 implementation (0x8000_0000);
+        // bit 30 is ASID bits and must not be mistaken for a mode encoding.
+        // ESP32-S31: writing a satp with ASID bits set from S-mode wedges the
+        // core (observed even with MODE=0/bare), so bring up with ASID=0.
+        #[cfg(feature = "esp32s31")]
+        let satp_val = 0x8000_0000usize | (satp_address >> 12);
+        #[cfg(not(feature = "esp32s31"))]
+        let satp_val = 0x8000_0000usize | ((pid as usize) << 22) | (satp_address >> 12);
+        let _ = pid;
+        process.satp = satp_val;
     }
 }

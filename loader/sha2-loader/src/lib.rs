@@ -1,5 +1,15 @@
 #![cfg_attr(any(target_os = "none", target_os = "xous"), no_std)]
 
+// On the ESP32-S31 there is no Betrusted `sha512` hardware engine; use the
+// portable software implementation instead. The two modules present the same
+// `Sha512` type (digest 0.9 API) so callers are target-agnostic.
+#[cfg(feature = "esp32s31")]
+mod soft;
+#[cfg(feature = "esp32s31")]
+pub use soft::Sha512;
+
+#[cfg(not(feature = "esp32s31"))]
+mod hw {
 use digest::{BlockInput, FixedOutputDirty, Reset, Update};
 use digest::consts::{U64, U128};
 type BlockSize = U128;
@@ -146,3 +156,8 @@ impl Reset for Sha512 {
 opaque_debug::implement!(Sha512);
 
 digest::impl_write!(Sha512);
+
+} // mod hw
+
+#[cfg(not(feature = "esp32s31"))]
+pub use hw::Sha512;

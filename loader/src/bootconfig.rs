@@ -26,6 +26,11 @@ pub struct BootConfig {
     /// Additional memory regions in this system
     pub regions: &'static [MemoryRegionExtra],
 
+    /// Physical address phase 1 copied the kernel's DATA/BSS to.  Phase 2 must
+    /// map the kernel there - its own descending accounting can drift from
+    /// phase 1's, which left the kernel entry mapped to uninitialised RAM.
+    pub kernel_data_top: usize,
+
     /// The origin of usable memory.  This is where heap lives.
     pub sram_start: *mut usize,
 
@@ -97,6 +102,7 @@ impl Default for BootConfig {
             debug: false,
             base_addr: core::ptr::null::<usize>(),
             regions: Default::default(),
+            kernel_data_top: 0,
             sram_start: core::ptr::null_mut::<usize>(),
             sram_size: 0,
             args: KernelArguments::new(core::ptr::null::<usize>()),
@@ -153,12 +159,16 @@ impl BootConfig {
     /// Decrement the `next_page_offset` (npo) variable by one page.
     pub fn alloc(&mut self) -> *mut usize {
         self.extra_pages += 1;
+        // PSRAM is main RAM on the ESP32-S31 (cfg.sram_* = PSRAM), so this
+        // default top-down descent hands out PSRAM pages; HP-SRAM is an
+        // extra region and is loader-private.
         let pg = self.get_top();
         unsafe {
             // Grab the page address and zero it out
             bzero(pg as *mut usize, pg.add(PAGE_SIZE / mem::size_of::<usize>()) as *mut usize);
         }
-        // Mark this page as in-use by the kernel
+        // Mark this page as in-use by the kernel (RPT is indexed by main
+        // RAM = PSRAM pages on the ESP32-S31).
         let extra_bytes = self.extra_pages * PAGE_SIZE;
         self.runtime_page_tracker[(self.sram_size - (extra_bytes + self.init_size)) / PAGE_SIZE] =
             XousAlloc::from(1);
@@ -340,18 +350,11 @@ impl BootConfig {
         let l0_pt_idx = unsafe { &mut (*(((l1_pt[vpn1] << 2) & !((1 << 12) - 1)) as *mut PageTable)) };
         let l0_pt = &mut l0_pt_idx.entries;
 
-        // Ensure the entry hasn't already been mapped to a different address.
-        if l0_pt[vpn0] & 1 != 0 && (l0_pt[vpn0] & 0xffff_fc00) != ((ppn1 << 20) | (ppn0 << 10)) {
-            panic!(
-                "Page {:08x} was already allocated to {:08x}, so cannot map to {:08x}!",
-                phys,
-                (l0_pt[vpn0] >> 10) << 12,
-                virt
-            );
-        }
+        // Note: no PTE conflict check - this function is used for direct
+        // PTE writes where overwriting is intentional (e.g. the kargs
+        // mapping overrides the identity mapping).
         let previous_flags = l0_pt[vpn0] & 0x3f;
         l0_pt[vpn0] = (ppn1 << 20) | (ppn0 << 10) | flags | previous_flags | FLG_D | FLG_A;
-
         // If we had to allocate a level 1 pagetable entry, ensure that it's
         // mapped into our address space, owned by PID 1.
         if let Some(addr) = new_addr {

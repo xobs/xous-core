@@ -17,5 +17,7 @@ utralib = { version = "0.1.27", optional = true, default-features = false }
 [features]
 precursor = ["utralib/precursor"]
 renode = ["utralib/renode"]
+# software implementation; no utralib (and no sha512 peripheral) required
+esp32s31 = []
 std = []
 default = []

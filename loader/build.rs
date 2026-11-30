@@ -12,7 +12,9 @@ fn main() {
         println!("cargo:rustc-link-search={}", out_dir.display());
         #[cfg(feature = "bao1x")]
         let p = PathBuf::from("src/platform/bao1x/link.x");
-        #[cfg(not(any(feature = "bao1x")))]
+        #[cfg(feature = "esp32s31")]
+        let p = PathBuf::from("src/platform/esp32s31/link.x");
+        #[cfg(not(any(feature = "bao1x", feature = "esp32s31")))]
         let p = PathBuf::from("src/platform/precursor/link.x");
 
         println!("cargo:rerun-if-changed={}", p.clone().into_os_string().into_string().unwrap());
