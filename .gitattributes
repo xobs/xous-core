@@ -15,6 +15,7 @@ Makefile text eol=lf
 *.mk text eol=lf
 *.sh text eol=lf
 *.ps1 text eol=crlf
+*.x text eol=lf
 *.py text eol=lf
 
 # Human-readable files
