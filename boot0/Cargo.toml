@@ -1,0 +1,12 @@
+[package]
+name = "boot0"
+version = "0.1.0"
+authors = ["Sean Cross <sean@xobs.io>"]
+edition = "2018"
+description = "ESP32-S31 second-stage boot stub: flash XIP setup and loader handoff"
+
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = true
