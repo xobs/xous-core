@@ -1,6 +1,15 @@
 // SPDX-FileCopyrightText: 2020 Sean Cross <sean@xobs.io>
 // SPDX-License-Identifier: Apache-2.0
 
+// Assemble RISC-V startup directly from source, without a prebuilt archive.
+#[cfg(baremetal)]
+core::arch::global_asm!(
+    ".set REGBYTES, {regbytes}\n.set HAS_ATOMICS, {has_atomics}",
+    include_str!("asm.S"),
+    regbytes = const core::mem::size_of::<usize>(),
+    has_atomics = const cfg!(target_feature = "a") as usize,
+);
+
 use riscv::register::{satp, sie, sstatus};
 
 pub mod exception;

@@ -25,11 +25,16 @@ fn main() {
 
     // For RISC-V and ARM, link in the startup library.
     if target.starts_with("riscv") || target.starts_with("arm") {
-        fs::copy(format!("bin/{}.a", target), out_dir.join(format!("lib{}.a", name))).unwrap();
+        // ARM still ships its startup code as a prebuilt archive; RISC-V
+        // gets it from global_asm!(include_str!("asm.S")) in
+        // src/arch/riscv/mod.rs so cargo rebuilds on asm.S edits.
+        if target.starts_with("arm") {
+            fs::copy(format!("bin/{}.a", target), out_dir.join(format!("lib{}.a", name))).unwrap();
 
-        println!("cargo:rustc-link-lib=static={}", name);
-        println!("cargo:rustc-link-search={}", out_dir.display());
-        println!("cargo:rerun-if-changed=bin/{}.a", target);
+            println!("cargo:rustc-link-lib=static={}", name);
+            println!("cargo:rustc-link-search={}", out_dir.display());
+            println!("cargo:rerun-if-changed=bin/{}.a", target);
+        }
         println!("cargo:rustc-link-arg=-Tlink.x");
 
         let linker_file_path = if target.starts_with("arm") {
